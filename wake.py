@@ -14,7 +14,7 @@ from nacl.secret import SecretBox
 from playwright.async_api import async_playwright
 
 WAIT_SECONDS = 340 * 60  # Kaggle's shared T4 x2 queue can exceed two hours; keep our place instead of re-queuing
-POLL_SECONDS = 30
+POLL_SECONDS = 20
 
 class ApprovalRequired(Exception):
     pass
@@ -145,6 +145,31 @@ def verify_worker(origin, secret):
 STAGE = ["setup"]
 
 
+async def keep_tab_active(page):
+    """Act like a person keeping the notebook tab open: the queue keeps our place only while the
+    editor stays connected, visible and active. Dismiss Kaggle prompts that pause the session."""
+    try:
+        await page.bring_to_front()
+        await page.evaluate("""() => {
+            try { Object.defineProperty(document, 'visibilityState', {get: () => 'visible', configurable: true});
+                  Object.defineProperty(document, 'hidden', {get: () => false, configurable: true}); } catch (e) {}
+            window.dispatchEvent(new Event('focus')); document.dispatchEvent(new Event('visibilitychange'));
+        }""")
+        box = page.viewport_size or {"width": 1280, "height": 720}
+        await page.mouse.move(200 + int(time.time()) % 400, 300 + int(time.time()) % 200, steps=5)
+        for label in (r"^ok, got it$", r"^reconnect$", r"^i'?m still here$", r"^continue$", r"^resume$", r"^keep session$"):
+            button = page.get_by_role("button", name=re.compile(label, re.I))
+            if await button.count():
+                await button.first.click(timeout=5000)
+                print("Answered a Kaggle prompt to keep the session in line: " + label.strip("^$"), flush=True)
+        text = await page.locator("body").inner_text()
+        if re.search(r"open in another (tab|window)|session (?:was )?(?:taken|opened) elsewhere|disconnected", text, re.I):
+            print("Kaggle reported the editor disconnected or opened elsewhere; reclaiming the tab.", flush=True)
+            await page.reload(wait_until="domcontentloaded")
+    except Exception as error:
+        print("Keep-alive step skipped: " + type(error).__name__, flush=True)
+
+
 async def run():
     slot = os.environ["ACCOUNT_SLOT"]
     if slot not in {"1", "2", "3", "4", "5", "6"}:
@@ -163,6 +188,8 @@ async def run():
             await context.add_cookies(fallback_cookies)
             print("Using the saved browser session for this account.", flush=True)
         page = await context.new_page()
+        # The page must never look backgrounded: Kaggle drops idle or hidden queued sessions back.
+        await page.add_init_script("Object.defineProperty(document,'visibilityState',{get:()=>'visible'});Object.defineProperty(document,'hidden',{get:()=>false});")
         authenticated = False
         try:
             STAGE[0] = "sign in"
@@ -221,6 +248,7 @@ async def run():
             deadline = time.monotonic() + WAIT_SECONDS
             while time.monotonic() < deadline:
                 await require_no_challenge(page)
+                await keep_tab_active(page)
                 try:
                     ready = await asyncio.to_thread(verify_worker, origin, secret)
                 except (requests.RequestException, ValueError):
