@@ -197,7 +197,16 @@ async def run():
                 raise ApprovalRequired("Session needs account-owner approval")
             STAGE[0] = "find Run All"
             run_all = page.get_by_role("button", name=re.compile(r"\brun all$", re.I))
-            await run_all.first.wait_for(timeout=30000)
+            try:
+                await run_all.first.wait_for(timeout=120000)
+            except Exception:
+                try:
+                    names = await page.locator("button, [role=button]").all_inner_texts()
+                    print("Editor page: " + page.url.split("?")[0][:100] + " | title: " + (await page.title())[:60], flush=True)
+                    print("Editor buttons: " + " | ".join(n.strip().replace("\n", " ")[:24] for n in names if n.strip())[:500], flush=True)
+                except Exception:
+                    pass
+                raise
             authenticated = True
             try:
                 already_ready = await asyncio.to_thread(verify_worker, origin, secret)
