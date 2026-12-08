@@ -89,7 +89,7 @@ async def login(page, email, password):
         print("Login page title: " + (await page.title())[:80], flush=True)
     except Exception:
         pass
-    email_option = page.get_by_role("button", name=re.compile("sign in with email", re.I))
+    email_option = page.get_by_role("button", name=re.compile(r"^(sign in with )?email$", re.I))
     if await email_option.count():
         await email_option.first.click()
     await page.get_by_role("textbox", name=re.compile("email", re.I)).fill(email)
