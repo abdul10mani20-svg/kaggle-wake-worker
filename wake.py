@@ -106,6 +106,9 @@ def verify_worker(origin, secret):
     return isinstance(health, dict) and isinstance(health.get("version"), int) and health["version"] >= 1 and health.get("heartbeat") is True
 
 
+STAGE = ["setup"]
+
+
 async def run():
     slot = os.environ["ACCOUNT_SLOT"]
     if slot not in {"1", "2", "3", "4", "5", "6"}:
@@ -113,6 +116,7 @@ async def run():
     url = notebook_url(os.environ["NOTEBOOK_SLUG"])
     key, secret = os.environ["SESSION_ENCRYPTION_KEY"], os.environ["WORKER_REGISTER_SECRET"]
     origin = os.environ["WORKER_ORIGIN"].rstrip("/")
+    STAGE[0] = "restore session"
     state = await asyncio.to_thread(restore_session, slot, key)
     fallback = os.environ.get("KAGGLE_COOKIES", "")
     if state is None and fallback:
@@ -123,6 +127,7 @@ async def run():
         page = await context.new_page()
         authenticated = False
         try:
+            STAGE[0] = "sign in"
             if state is None:
                 await login(page, os.environ["KAGGLE_EMAIL"], os.environ["KAGGLE_PASSWORD"])
             await page.goto(url + "/edit", wait_until="domcontentloaded")
@@ -140,6 +145,7 @@ async def run():
                 await require_no_challenge(page)
             if "/account/login" in page.url:
                 raise ApprovalRequired("Session needs account-owner approval")
+            STAGE[0] = "find Run All"
             run_all = page.get_by_role("button", name=re.compile(r"^run all$", re.I))
             await run_all.first.wait_for(timeout=30000)
             authenticated = True
@@ -152,6 +158,7 @@ async def run():
                 stop = page.get_by_role("button", name=re.compile(r"stop (?:session|execution|all)|cancel run", re.I))
                 if not await stop.count():
                     await run_all.first.click()
+            STAGE[0] = "wait for worker"
             deadline = time.monotonic() + WAIT_SECONDS
             while time.monotonic() < deadline:
                 await require_no_challenge(page)
@@ -183,7 +190,8 @@ if __name__ == "__main__":
     except ApprovalRequired:
         print("Account approval required. Security checks were not bypassed.", flush=True)
         raise SystemExit(2)
-    except Exception:
-        # Playwright exceptions can contain filled inputs or infrastructure URLs.
+    except Exception as error:
+        # Playwright exceptions can contain filled inputs or infrastructure URLs; log only stage and type.
+        print(f"Failed at stage: {STAGE[0]} ({type(error).__name__}).", flush=True)
         print("Startup failed safely. No live worker was confirmed; no credentials were logged.", flush=True)
         raise SystemExit(1)
