@@ -95,7 +95,13 @@ async def login(page, email, password):
     await page.get_by_role("textbox", name=re.compile("email", re.I)).fill(email)
     await page.locator('input[type="password"]').fill(password)
     await page.get_by_role("button", name=re.compile(r"^sign in$", re.I)).click()
-    await page.wait_for_timeout(2500)
+    await page.wait_for_timeout(5000)
+    try:
+        body = await page.locator("body").inner_text()
+        hints = re.findall(r"(?i)(invalid[^.\n]{0,60}|incorrect[^.\n]{0,60}|captcha[^.\n]{0,40}|verif[^.\n]{0,60}|robot[^.\n]{0,40}|password[^.\n]{0,40})", body)
+        print("After sign-in: still on login page=" + str("/account/login" in page.url) + "; notes: " + " | ".join(h[:70] for h in hints[:6]), flush=True)
+    except Exception:
+        pass
     await require_no_challenge(page)
     if "/account/login" in page.url:
         raise ApprovalRequired("Sign-in was not accepted")
