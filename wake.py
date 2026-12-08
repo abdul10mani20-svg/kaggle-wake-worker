@@ -13,7 +13,7 @@ import requests
 from nacl.secret import SecretBox
 from playwright.async_api import async_playwright
 
-WAIT_SECONDS = 120 * 60
+WAIT_SECONDS = 340 * 60  # Kaggle's shared T4 x2 queue can exceed two hours; keep our place instead of re-queuing
 POLL_SECONDS = 30
 
 class ApprovalRequired(Exception):
@@ -234,9 +234,13 @@ async def run():
                         raise RuntimeError("Worker registration was not accepted")
                     print("Private worker health and registration confirmed.", flush=True)
                     return
-                print(f"Waiting for verified worker readiness; {int((deadline-time.monotonic())/60)} minutes remaining.", flush=True)
+                try:
+                    status = re.search(r"(Session (?:is )?[Ss]tarting|Queued|Running|Session (?:stopped|failed|error)[^\n]*)", await page.locator("body").inner_text())
+                except Exception:
+                    status = None
+                print(f"Kaggle status: {status.group(1) if status else 'unknown'}; waiting for verified worker readiness; {int((deadline-time.monotonic())/60)} minutes remaining.", flush=True)
                 await asyncio.sleep(POLL_SECONDS)
-            raise RuntimeError("Worker was not ready within the two-hour startup window")
+            raise RuntimeError("Worker was not ready within the startup window")
         finally:
             if authenticated:
                 encrypted = encode_session(await context.storage_state(), key)
