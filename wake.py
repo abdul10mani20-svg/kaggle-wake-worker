@@ -37,6 +37,29 @@ def validate_state(state):
     return {"cookies": cookies, "origins": []}
 
 
+def normalize_cookies(raw):
+    """Accept a browser-extension array, a {"cookies": [...]} state or an {"all_cookies": {...}} export.
+    Returns Playwright add_cookies entries restricted to www.kaggle.com."""
+    if isinstance(raw, dict) and isinstance(raw.get("all_cookies"), dict):
+        items = []
+        for name, c in raw["all_cookies"].items():
+            if isinstance(c, dict) and c.get("value"):
+                items.append({"name": name, "value": c["value"], "domain": c.get("domain", "www.kaggle.com"),
+                              "httpOnly": bool(c.get("httpOnly")), "secure": True})
+    else:
+        items = validate_state(raw)["cookies"]
+    out = []
+    for c in items:
+        if not c.get("name") or not c.get("value") or c.get("domain", "").lstrip(".") not in ("kaggle.com", "www.kaggle.com"):
+            continue
+        entry = {"name": c["name"], "value": c["value"], "url": "https://www.kaggle.com/",
+                 "httpOnly": bool(c.get("httpOnly")), "secure": True, "sameSite": "Lax"}
+        out.append(entry)
+    if not out:
+        raise ValueError("Session contains no usable cookies")
+    return out
+
+
 def session_box(key):
     return SecretBox(hashlib.sha256(key.encode()).digest())
 
@@ -132,28 +155,32 @@ async def run():
     STAGE[0] = "restore session"
     state = await asyncio.to_thread(restore_session, slot, key)
     fallback = os.environ.get("KAGGLE_COOKIES", "")
-    if state is None and fallback:
-        state = validate_state(json.loads(fallback))
+    fallback_cookies = normalize_cookies(json.loads(fallback)) if fallback else None
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch(headless=True)
         context = await browser.new_context(**({"storage_state": state} if state else {}))
+        if state is None and fallback_cookies:
+            await context.add_cookies(fallback_cookies)
+            print("Using the saved browser session for this account.", flush=True)
         page = await context.new_page()
         authenticated = False
         try:
             STAGE[0] = "sign in"
-            if state is None:
+            if state is None and not fallback_cookies:
                 await login(page, os.environ["KAGGLE_EMAIL"], os.environ["KAGGLE_PASSWORD"])
             await page.goto(url + "/edit", wait_until="domcontentloaded")
             await require_no_challenge(page)
             if "/account/login" in page.url or await page.get_by_role("button", name=re.compile(r"^sign in$", re.I)).count():
+                if fallback_cookies and state is None:
+                    print("Kaggle did not accept the saved browser session; trying the saved email sign-in.", flush=True)
                 try:
                     await login(page, os.environ["KAGGLE_EMAIL"], os.environ["KAGGLE_PASSWORD"])
                 except ApprovalRequired:
                     # Existing, authorized fallback only. Never solve or conceal a challenge.
-                    if not fallback or state == validate_state(json.loads(fallback)):
+                    if not fallback_cookies or state is None:
                         raise
                     await context.clear_cookies()
-                    await context.add_cookies(validate_state(json.loads(fallback))["cookies"])
+                    await context.add_cookies(fallback_cookies)
                 await page.goto(url + "/edit", wait_until="domcontentloaded")
                 await require_no_challenge(page)
             if "/account/login" in page.url:
