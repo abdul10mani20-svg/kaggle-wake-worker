@@ -82,6 +82,13 @@ async def require_no_challenge(page):
 async def login(page, email, password):
     await page.goto("https://www.kaggle.com/account/login", wait_until="domcontentloaded")
     await require_no_challenge(page)
+    await page.wait_for_timeout(3000)
+    try:
+        names = await page.locator("button, a[role=button]").all_inner_texts()
+        print("Login page buttons: " + " | ".join(n.strip()[:40] for n in names[:15] if n.strip()), flush=True)
+        print("Login page title: " + (await page.title())[:80], flush=True)
+    except Exception:
+        pass
     email_option = page.get_by_role("button", name=re.compile("sign in with email", re.I))
     if await email_option.count():
         await email_option.first.click()
