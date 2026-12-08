@@ -168,8 +168,18 @@ async def run():
             STAGE[0] = "sign in"
             if state is None and not fallback_cookies:
                 await login(page, os.environ["KAGGLE_EMAIL"], os.environ["KAGGLE_PASSWORD"])
+            if state is None and fallback_cookies:
+                await page.goto("https://www.kaggle.com/me", wait_until="domcontentloaded")
+                await page.wait_for_timeout(2000)
+                if "/account/login" in page.url:
+                    print("Kaggle rejected the saved browser session (signed out or expired). Export this account's cookies again.", flush=True)
+                    raise ApprovalRequired("Saved session rejected")
+                print("Saved browser session accepted by Kaggle.", flush=True)
             await page.goto(url + "/edit", wait_until="domcontentloaded")
             await require_no_challenge(page)
+            if "We can't find that page" in await page.locator("body").inner_text():
+                print("Kaggle says the notebook page does not exist for this account.", flush=True)
+                raise RuntimeError("Notebook not found")
             if "/account/login" in page.url or await page.get_by_role("button", name=re.compile(r"^sign in$", re.I)).count():
                 if fallback_cookies and state is None:
                     print("Kaggle did not accept the saved browser session; trying the saved email sign-in.", flush=True)
