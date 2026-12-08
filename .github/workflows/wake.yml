@@ -1,0 +1,55 @@
+name: Start VibeVid worker
+on:
+  workflow_dispatch:
+    inputs:
+      account:
+        description: Configured account slot
+        type: choice
+        options: ['1', '2', '3', '4', '5', '6']
+        required: true
+      request_id:
+        description: Startup receipt identifier
+        type: string
+        required: true
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: vibevid-single-worker
+  cancel-in-progress: false
+jobs:
+  wake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 130
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install browser dependencies
+        run: |
+          pip install playwright==1.57.0 requests==2.32.5 PyNaCl==1.6.0
+          python -m playwright install --with-deps chromium
+      - name: Start and verify worker
+        env:
+          ACCOUNT_SLOT: ${{ inputs.account }}
+          STARTUP_REQUEST_ID: ${{ inputs.request_id }}
+          KAGGLE_EMAIL: ${{ secrets[format('KAGGLE_ACCOUNT_{0}_EMAIL', inputs.account)] }}
+          KAGGLE_PASSWORD: ${{ secrets[format('KAGGLE_ACCOUNT_{0}_PASSWORD', inputs.account)] }}
+          KAGGLE_COOKIES: ${{ secrets[format('KAGGLE_ACCOUNT_{0}_COOKIES', inputs.account)] }}
+          NOTEBOOK_SLUG: ${{ vars[format('NOTEBOOK_SLUG_{0}', inputs.account)] }}
+          WORKER_ORIGIN: ${{ secrets[format('WORKER_ORIGIN_{0}', inputs.account)] }}
+          REGISTER_URL: ${{ vars.REGISTER_URL }}
+          WORKER_REGISTER_SECRET: ${{ secrets.WORKER_REGISTER_SECRET }}
+          SESSION_ENCRYPTION_KEY: ${{ secrets.ENGINE_SESSION_ENCRYPTION_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPOSITORY: ${{ github.repository }}
+        run: python wake.py
+      - name: Preserve encrypted session
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: session-${{ inputs.account }}
+          path: ${{ runner.temp }}/vibevid-session.enc
+          if-no-files-found: ignore
+          retention-days: 7

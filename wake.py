@@ -1,0 +1,189 @@
+"""Ordinary authorized browser automation; never bypass verification or bot challenges."""
+import asyncio
+import hashlib
+import io
+import json
+import os
+import re
+import time
+import zipfile
+from pathlib import Path
+
+import requests
+from nacl.secret import SecretBox
+from playwright.async_api import async_playwright
+
+WAIT_SECONDS = 120 * 60
+POLL_SECONDS = 30
+
+class ApprovalRequired(Exception):
+    pass
+
+
+def notebook_url(slug):
+    if not re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_-]+", slug):
+        raise ValueError("Invalid notebook configuration")
+    return "https://www.kaggle.com/code/" + slug
+
+
+def validate_state(state):
+    # Restore only this service's session, never arbitrary origins.
+    cookies = state if isinstance(state, list) else state.get("cookies", [])
+    if not isinstance(cookies, list) or any(
+        not isinstance(c, dict) or c.get("domain", "").lstrip(".") not in ("kaggle.com", "www.kaggle.com")
+        for c in cookies
+    ):
+        raise ValueError("Session contains an unsupported domain")
+    return {"cookies": cookies, "origins": []}
+
+
+def session_box(key):
+    return SecretBox(hashlib.sha256(key.encode()).digest())
+
+
+def encode_session(state, key):
+    return bytes(session_box(key).encrypt(json.dumps(validate_state(state)).encode()))
+
+
+def decode_session(data, key):
+    return validate_state(json.loads(session_box(key).decrypt(data)))
+
+
+def restore_session(slot, key):
+    token, repo = os.environ["GH_TOKEN"], os.environ["GH_REPOSITORY"]
+    headers = {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"}
+    response = requests.get(f"https://api.github.com/repos/{repo}/actions/artifacts", headers=headers,
+                            params={"name": f"session-{slot}", "per_page": 10}, timeout=20)
+    response.raise_for_status()
+    for artifact in response.json().get("artifacts", []):
+        if artifact.get("expired"):
+            continue
+        try:
+            archive = requests.get(artifact["archive_download_url"], headers=headers, timeout=20)
+            archive.raise_for_status()
+            if len(archive.content) > 1_000_000:
+                continue
+            with zipfile.ZipFile(io.BytesIO(archive.content)) as zipped:
+                entry = zipped.getinfo("vibevid-session.enc")
+                if entry.file_size > 500_000:
+                    continue
+                return decode_session(zipped.read(entry), key)
+        except Exception:
+            print("Saved encrypted session unavailable; checking configured fallback.", flush=True)
+    return None
+
+
+async def require_no_challenge(page):
+    text = await page.locator("body").inner_text()
+    if re.search(r"verify (?:you are human|your identity)|check your email|verification code|unusual activity|confirm.*sign.in|complete.*captcha", text, re.I):
+        raise ApprovalRequired("Account verification is required; no bypass attempted")
+
+
+async def login(page, email, password):
+    await page.goto("https://www.kaggle.com/account/login", wait_until="domcontentloaded")
+    await require_no_challenge(page)
+    email_option = page.get_by_role("button", name=re.compile("sign in with email", re.I))
+    if await email_option.count():
+        await email_option.first.click()
+    await page.get_by_role("textbox", name=re.compile("email", re.I)).fill(email)
+    await page.locator('input[type="password"]').fill(password)
+    await page.get_by_role("button", name=re.compile(r"^sign in$", re.I)).click()
+    await page.wait_for_timeout(2500)
+    await require_no_challenge(page)
+    if "/account/login" in page.url:
+        raise ApprovalRequired("Sign-in was not accepted")
+
+
+def verify_worker(origin, secret):
+    if not origin.startswith("https://") or requests.utils.urlparse(origin).hostname is None:
+        raise ValueError("Worker origin must use HTTPS")
+    response = requests.get(origin.rstrip("/") + "/vibevid/health",
+        headers={"Authorization": "Bearer " + secret, "ngrok-skip-browser-warning": "true"},
+        timeout=10, allow_redirects=False)
+    if response.status_code != 200:
+        return False
+    health = response.json()
+    return isinstance(health, dict) and isinstance(health.get("version"), int) and health["version"] >= 1 and health.get("heartbeat") is True
+
+
+async def run():
+    slot = os.environ["ACCOUNT_SLOT"]
+    if slot not in {"1", "2", "3", "4", "5", "6"}:
+        raise ValueError("Unsupported account slot")
+    url = notebook_url(os.environ["NOTEBOOK_SLUG"])
+    key, secret = os.environ["SESSION_ENCRYPTION_KEY"], os.environ["WORKER_REGISTER_SECRET"]
+    origin = os.environ["WORKER_ORIGIN"].rstrip("/")
+    state = await asyncio.to_thread(restore_session, slot, key)
+    fallback = os.environ.get("KAGGLE_COOKIES", "")
+    if state is None and fallback:
+        state = validate_state(json.loads(fallback))
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=True)
+        context = await browser.new_context(**({"storage_state": state} if state else {}))
+        page = await context.new_page()
+        authenticated = False
+        try:
+            if state is None:
+                await login(page, os.environ["KAGGLE_EMAIL"], os.environ["KAGGLE_PASSWORD"])
+            await page.goto(url + "/edit", wait_until="domcontentloaded")
+            await require_no_challenge(page)
+            if "/account/login" in page.url or await page.get_by_role("button", name=re.compile(r"^sign in$", re.I)).count():
+                try:
+                    await login(page, os.environ["KAGGLE_EMAIL"], os.environ["KAGGLE_PASSWORD"])
+                except ApprovalRequired:
+                    # Existing, authorized fallback only. Never solve or conceal a challenge.
+                    if not fallback or state == validate_state(json.loads(fallback)):
+                        raise
+                    await context.clear_cookies()
+                    await context.add_cookies(validate_state(json.loads(fallback))["cookies"])
+                await page.goto(url + "/edit", wait_until="domcontentloaded")
+                await require_no_challenge(page)
+            if "/account/login" in page.url:
+                raise ApprovalRequired("Session needs account-owner approval")
+            run_all = page.get_by_role("button", name=re.compile(r"^run all$", re.I))
+            await run_all.first.wait_for(timeout=30000)
+            authenticated = True
+            try:
+                already_ready = await asyncio.to_thread(verify_worker, origin, secret)
+            except (requests.RequestException, ValueError):
+                already_ready = False
+            if not already_ready:
+                # Do not restart a notebook that is already executing.
+                stop = page.get_by_role("button", name=re.compile(r"stop (?:session|execution|all)|cancel run", re.I))
+                if not await stop.count():
+                    await run_all.first.click()
+            deadline = time.monotonic() + WAIT_SECONDS
+            while time.monotonic() < deadline:
+                await require_no_challenge(page)
+                try:
+                    ready = await asyncio.to_thread(verify_worker, origin, secret)
+                except (requests.RequestException, ValueError):
+                    ready = False
+                if ready:
+                    response = await asyncio.to_thread(requests.post, os.environ["REGISTER_URL"],
+                        headers={"Authorization": "Bearer " + secret},
+                        json={"status": "online", "worker_url": origin}, timeout=20, allow_redirects=False)
+                    response.raise_for_status()
+                    if response.json().get("ok") is not True:
+                        raise RuntimeError("Worker registration was not accepted")
+                    print("Private worker health and registration confirmed.", flush=True)
+                    return
+                print(f"Waiting for verified worker readiness; {int((deadline-time.monotonic())/60)} minutes remaining.", flush=True)
+                await asyncio.sleep(POLL_SECONDS)
+            raise RuntimeError("Worker was not ready within the two-hour startup window")
+        finally:
+            if authenticated:
+                encrypted = encode_session(await context.storage_state(), key)
+                Path(os.environ["RUNNER_TEMP"], "vibevid-session.enc").write_bytes(encrypted)
+            await browser.close()
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(run())
+    except ApprovalRequired:
+        print("Account approval required. Security checks were not bypassed.", flush=True)
+        raise SystemExit(2)
+    except Exception:
+        # Playwright exceptions can contain filled inputs or infrastructure URLs.
+        print("Startup failed safely. No live worker was confirmed; no credentials were logged.", flush=True)
+        raise SystemExit(1)
