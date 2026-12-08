@@ -196,7 +196,7 @@ async def run():
             if "/account/login" in page.url:
                 raise ApprovalRequired("Session needs account-owner approval")
             STAGE[0] = "find Run All"
-            run_all = page.get_by_role("button", name=re.compile(r"^run all$", re.I))
+            run_all = page.get_by_role("button", name=re.compile(r"\brun all$", re.I))
             await run_all.first.wait_for(timeout=30000)
             authenticated = True
             try:
