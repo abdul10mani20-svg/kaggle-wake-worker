@@ -177,6 +177,24 @@ async def keep_tab_active(page):
         print("Keep-alive step skipped: " + type(error).__name__, flush=True)
 
 
+async def ensure_internet(page):
+    """The engine downloads its code and models; Kaggle leaves Internet off by default per notebook."""
+    try:
+        await page.get_by_text("Settings", exact=True).first.click(timeout=15000)
+        await page.wait_for_timeout(800)
+        turn_on = page.get_by_role("menuitem", name=re.compile(r"turn on internet", re.I))
+        if await turn_on.count():
+            await turn_on.first.click(timeout=10000)
+            await page.wait_for_timeout(3000)
+            print("Internet was off for this notebook; turned it on.", flush=True)
+        else:
+            print("Notebook internet is on.", flush=True)
+            await page.keyboard.press("Escape")
+    except Exception as error:
+        print("Internet check skipped: " + type(error).__name__, flush=True)
+        await page.keyboard.press("Escape")
+
+
 async def wait_for_editor(page, run_all):
     """Wait until the draft session has finished starting and Run All is clickable."""
     deadline = time.monotonic() + EDITOR_READY_SECONDS
@@ -278,6 +296,8 @@ async def run():
             if not already_ready:
                 STAGE[0] = "wait for editor"
                 await wait_for_editor(page, run_all)
+                STAGE[0] = "check internet"
+                await ensure_internet(page)
                 STAGE[0] = "click Run All"
                 # Do not restart a notebook that is already executing.
                 stop = page.get_by_role("button", name=re.compile(r"stop (?:session|execution|all)|cancel run", re.I))
