@@ -15,8 +15,15 @@ from playwright.async_api import async_playwright
 
 WAIT_SECONDS = 340 * 60  # Kaggle's shared T4 x2 queue can exceed two hours; keep our place instead of re-queuing
 POLL_SECONDS = 20
+EDITOR_READY_SECONDS = 8 * 60  # "Draft session starting..." must finish before Run All does anything
+# A queued request that never moves past "Queued" ends the run so the watchdog can try the next account.
+QUEUE_GIVE_UP_SECONDS = int(os.environ.get("QUEUE_GIVE_UP_MINUTES", "90")) * 60
 
 class ApprovalRequired(Exception):
+    pass
+
+
+class QueueStalled(Exception):
     pass
 
 
@@ -28,13 +35,13 @@ def notebook_url(slug):
 
 def validate_state(state):
     # Restore only this service's session, never arbitrary origins.
-    cookies = state if isinstance(state, list) else state.get("cookies", [])
-    if not isinstance(cookies, list) or any(
-        not isinstance(c, dict) or c.get("domain", "").lstrip(".") not in ("kaggle.com", "www.kaggle.com")
-        for c in cookies
-    ):
-        raise ValueError("Session contains an unsupported domain")
-    return {"cookies": cookies, "origins": []}
+    # Third-party cookies the editor picks up (Google, telemetry) are dropped, never fatal.
+    cookies = state if isinstance(state, list) else (state.get("cookies", []) if isinstance(state, dict) else None)
+    if not isinstance(cookies, list):
+        raise ValueError("Session is not a cookie list")
+    kept = [c for c in cookies if isinstance(c, dict)
+            and c.get("domain", "").lstrip(".") in ("kaggle.com", "www.kaggle.com")]
+    return {"cookies": kept, "origins": []}
 
 
 def normalize_cookies(raw):
@@ -170,6 +177,35 @@ async def keep_tab_active(page):
         print("Keep-alive step skipped: " + type(error).__name__, flush=True)
 
 
+async def wait_for_editor(page, run_all):
+    """Wait until the draft session has finished starting and Run All is clickable."""
+    deadline = time.monotonic() + EDITOR_READY_SECONDS
+    while time.monotonic() < deadline:
+        await keep_tab_active(page)
+        try:
+            text = await page.locator("body").inner_text()
+            starting = re.search(r"draft session starting|connecting to (?:the )?kernel|loading editor", text, re.I)
+            if not starting and await run_all.first.is_enabled():
+                return
+        except Exception:
+            pass
+        await asyncio.sleep(10)
+    print("Editor still starting after the wait; trying Run All anyway.", flush=True)
+
+
+async def click_run_all(page, run_all, attempts=4):
+    for attempt in range(attempts):
+        try:
+            await run_all.first.click(timeout=30000)
+            print("Run All clicked.", flush=True)
+            return
+        except Exception as error:
+            print(f"Run All not clickable yet (attempt {attempt + 1}: {type(error).__name__}); retrying.", flush=True)
+            await keep_tab_active(page)
+            await asyncio.sleep(20)
+    raise RuntimeError("Run All could not be clicked")
+
+
 async def run():
     slot = os.environ["ACCOUNT_SLOT"]
     if slot not in {"1", "2", "3", "4", "5", "6"}:
@@ -240,12 +276,16 @@ async def run():
             except (requests.RequestException, ValueError):
                 already_ready = False
             if not already_ready:
+                STAGE[0] = "wait for editor"
+                await wait_for_editor(page, run_all)
+                STAGE[0] = "click Run All"
                 # Do not restart a notebook that is already executing.
                 stop = page.get_by_role("button", name=re.compile(r"stop (?:session|execution|all)|cancel run", re.I))
                 if not await stop.count():
-                    await run_all.first.click()
+                    await click_run_all(page, run_all)
             STAGE[0] = "wait for worker"
             deadline = time.monotonic() + WAIT_SECONDS
+            queued_since = None
             while time.monotonic() < deadline:
                 await require_no_challenge(page)
                 await keep_tab_active(page)
@@ -266,18 +306,36 @@ async def run():
                     status = re.search(r"(Session (?:is )?[Ss]tarting|Queued|Running|Session (?:stopped|failed|error)[^\n]*)", await page.locator("body").inner_text())
                 except Exception:
                     status = None
-                print(f"Kaggle status: {status.group(1) if status else 'unknown'}; waiting for verified worker readiness; {int((deadline-time.monotonic())/60)} minutes remaining.", flush=True)
+                label = status.group(1) if status else "unknown"
+                if label == "Queued":
+                    queued_since = queued_since or time.monotonic()
+                    if time.monotonic() - queued_since > QUEUE_GIVE_UP_SECONDS:
+                        print("Kaggle kept this account queued too long; ending so the next account can be tried.", flush=True)
+                        raise QueueStalled("Queue did not move")
+                else:
+                    queued_since = None
+                print(f"Kaggle status: {label}; waiting for verified worker readiness; {int((deadline-time.monotonic())/60)} minutes remaining.", flush=True)
                 await asyncio.sleep(POLL_SECONDS)
             raise RuntimeError("Worker was not ready within the startup window")
         finally:
+            # Saving the refreshed session must never hide the real outcome or abort the run.
             if authenticated:
-                encrypted = encode_session(await context.storage_state(), key)
-                Path(os.environ["RUNNER_TEMP"], "vibevid-session.enc").write_bytes(encrypted)
-            await browser.close()
+                try:
+                    encrypted = encode_session(await context.storage_state(), key)
+                    Path(os.environ["RUNNER_TEMP"], "vibevid-session.enc").write_bytes(encrypted)
+                except Exception as error:
+                    print("Could not save the refreshed session: " + type(error).__name__, flush=True)
+            try:
+                await browser.close()
+            except Exception:
+                pass
 
 if __name__ == "__main__":
     try:
         asyncio.run(run())
+    except QueueStalled:
+        print(f"Failed at stage: {STAGE[0]} (QueueStalled).", flush=True)
+        raise SystemExit(3)
     except ApprovalRequired:
         print("Account approval required. Security checks were not bypassed.", flush=True)
         raise SystemExit(2)
