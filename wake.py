@@ -18,6 +18,11 @@ POLL_SECONDS = 20
 EDITOR_READY_SECONDS = 8 * 60  # "Draft session starting..." must finish before Run All does anything
 # A queued request that never moves past "Queued" ends the run so the watchdog can try the next account.
 QUEUE_GIVE_UP_SECONDS = int(os.environ.get("QUEUE_GIVE_UP_MINUTES", "90")) * 60
+DRAFT_STALL_SECONDS = 4 * 60  # "Draft session starting..." that never finishes means this account is stuck
+JOB_SECONDS = 345 * 60  # stay a little under the 350-minute job limit
+HANDOFF_MARGIN_SECONDS = 8 * 60  # hand the open tab to a fresh run before this one is stopped
+UNHEALTHY_CHECKS_TO_STOP = 6  # about two minutes of failed health checks means the session is gone
+STARTED = time.monotonic()
 
 class ApprovalRequired(Exception):
     pass
@@ -177,27 +182,63 @@ async def keep_tab_active(page):
         print("Keep-alive step skipped: " + type(error).__name__, flush=True)
 
 
-async def ensure_internet(page):
-    """The engine downloads its code and models; Kaggle leaves Internet off by default per notebook."""
-    try:
-        await page.get_by_text("Settings", exact=True).first.click(timeout=15000)
-        await page.wait_for_timeout(800)
-        turn_on = page.get_by_role("menuitem", name=re.compile(r"turn on internet", re.I))
-        if await turn_on.count():
-            await turn_on.first.click(timeout=10000)
-            await page.wait_for_timeout(3000)
-            print("Internet was off for this notebook; turned it on.", flush=True)
-        else:
-            print("Notebook internet is on.", flush=True)
+async def internet_menu_state(page):
+    """Open Settings and report 'on', 'off' or None; leaves the menu open."""
+    await page.get_by_text("Settings", exact=True).first.click(timeout=15000)
+    await page.wait_for_timeout(800)
+    if await page.get_by_role("menuitem", name=re.compile(r"turn on internet", re.I)).count():
+        return "off"
+    if await page.get_by_role("menuitem", name=re.compile(r"turn off internet", re.I)).count():
+        return "on"
+    return None
+
+
+async def confirm_dialog(page):
+    """Kaggle asks to confirm switching Internet on; Escape would cancel it, so press the confirm button."""
+    for _ in range(5):
+        dialog = page.locator("[role=dialog], .MuiDialog-root")
+        if await dialog.count():
+            for label in (r"^turn on", r"^confirm", r"^ok$", r"^yes", r"^continue", r"^save"):
+                button = dialog.first.get_by_role("button", name=re.compile(label, re.I))
+                if await button.count():
+                    await button.last.click(timeout=10000)
+                    await page.wait_for_timeout(2000)
+                    return True
+        await page.wait_for_timeout(1000)
+    return False
+
+
+async def ensure_internet(page, attempts=3):
+    """The engine downloads its code and models. Turn Internet on, confirm it, and check it stayed on."""
+    for attempt in range(attempts):
+        try:
+            state = await internet_menu_state(page)
+            if state == "on":
+                await page.keyboard.press("Escape")
+                print("Notebook internet is on.", flush=True)
+                return True
+            if state == "off":
+                await page.get_by_role("menuitem", name=re.compile(r"turn on internet", re.I)).first.click(timeout=10000)
+                confirmed = await confirm_dialog(page)
+                await page.wait_for_timeout(3000)
+                print("Internet was off; turned it on" + (" and confirmed." if confirmed else "."), flush=True)
+                continue  # re-open the menu to verify it actually stayed on
             await page.keyboard.press("Escape")
-    except Exception as error:
-        print("Internet check skipped: " + type(error).__name__, flush=True)
-        await page.keyboard.press("Escape")
+        except Exception as error:
+            print(f"Internet check attempt {attempt + 1} skipped: " + type(error).__name__, flush=True)
+            try:
+                await page.keyboard.press("Escape")
+            except Exception:
+                pass
+        await asyncio.sleep(5)
+    print("Could not confirm Internet is on for this notebook.", flush=True)
+    return False
 
 
 async def wait_for_editor(page, run_all):
     """Wait until the draft session has finished starting and Run All is clickable."""
     deadline = time.monotonic() + EDITOR_READY_SECONDS
+    draft_since = None
     while time.monotonic() < deadline:
         await keep_tab_active(page)
         try:
@@ -205,6 +246,15 @@ async def wait_for_editor(page, run_all):
             starting = re.search(r"draft session starting|connecting to (?:the )?kernel|loading editor", text, re.I)
             if not starting and await run_all.first.is_enabled():
                 return
+            if starting and re.search(r"draft session starting", text, re.I):
+                draft_since = draft_since or time.monotonic()
+                if time.monotonic() - draft_since > DRAFT_STALL_SECONDS:
+                    print("Kaggle's draft session stayed stuck while starting; ending so another account can be tried.", flush=True)
+                    raise QueueStalled("Draft session did not start")
+            else:
+                draft_since = None
+        except QueueStalled:
+            raise
         except Exception:
             pass
         await asyncio.sleep(10)
@@ -222,6 +272,44 @@ async def click_run_all(page, run_all, attempts=4):
             await keep_tab_active(page)
             await asyncio.sleep(20)
     raise RuntimeError("Run All could not be clicked")
+
+
+def handoff_to_fresh_run():
+    """GitHub stops a job after 350 minutes; start the next run for this account so the tab stays open."""
+    token, repo = os.environ.get("GH_TOKEN"), os.environ.get("GH_REPOSITORY")
+    if not token or not repo:
+        return False
+    headers = {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"}
+    response = requests.post(f"https://api.github.com/repos/{repo}/actions/workflows/wake.yml/dispatches", headers=headers,
+        json={"ref": os.environ.get("GITHUB_REF_NAME", "main"),
+              "inputs": {"account": os.environ["ACCOUNT_SLOT"], "request_id": "handoff-" + str(int(time.time()))}}, timeout=20)
+    return response.status_code == 204
+
+
+async def keep_worker_online(page, origin, secret):
+    """Stay with the open notebook while the worker runs: closing the tab lets Kaggle reclaim the session."""
+    failures = 0
+    last_note = 0.0
+    while True:
+        remaining = JOB_SECONDS - (time.monotonic() - STARTED)
+        if remaining < HANDOFF_MARGIN_SECONDS:
+            handed = await asyncio.to_thread(handoff_to_fresh_run)
+            print("Handing the open session to a fresh run before the job limit." if handed
+                  else "Could not start a follow-up run; the watchdog will restart the engine if it stops.", flush=True)
+            return
+        await keep_tab_active(page)
+        try:
+            healthy = await asyncio.to_thread(verify_worker, origin, secret)
+        except (requests.RequestException, ValueError):
+            healthy = False
+        failures = 0 if healthy else failures + 1
+        if failures >= UNHEALTHY_CHECKS_TO_STOP:
+            print("Worker stopped answering health checks; ending so the watchdog can start another account.", flush=True)
+            return
+        if time.monotonic() - last_note > 15 * 60:
+            last_note = time.monotonic()
+            print(f"Worker online; keeping the notebook tab open ({int(remaining / 60)} minutes left in this run).", flush=True)
+        await asyncio.sleep(POLL_SECONDS)
 
 
 async def run():
@@ -294,6 +382,8 @@ async def run():
             except (requests.RequestException, ValueError):
                 already_ready = False
             if not already_ready:
+                STAGE[0] = "check internet"
+                await ensure_internet(page)  # as soon as the editor loads, even if the draft is slow
                 STAGE[0] = "wait for editor"
                 await wait_for_editor(page, run_all)
                 STAGE[0] = "check internet"
@@ -321,6 +411,8 @@ async def run():
                     if response.json().get("ok") is not True:
                         raise RuntimeError("Worker registration was not accepted")
                     print("Private worker health and registration confirmed.", flush=True)
+                    STAGE[0] = "keep worker online"
+                    await keep_worker_online(page, origin, secret)
                     return
                 try:
                     status = re.search(r"(Session (?:is )?[Ss]tarting|Queued|Running|Session (?:stopped|failed|error)[^\n]*)", await page.locator("body").inner_text())
