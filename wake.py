@@ -345,12 +345,14 @@ def observe_session(page):
         try:
             request = json.loads(response.request.post_data or "{}")
             data = await response.json()
-            if isinstance(data.get("draft"), dict):
+            if isinstance(data.get("draft"), dict) and isinstance(request.get("kernelId"), int):
                 state["draft"] = data["draft"]
+                state["draft_kernel_id"] = request["kernelId"]
+                state["session_id"] = data.get("sessionId")
             status = data.get("sessionStatus")
             if isinstance(status, str) and status.upper() in {"RUNNING", "STARTING", "QUEUED", *STOPPED_STATES} and isinstance(request.get("kernelId"), int):
                 state.update(status=status.upper(), at=time.monotonic(), kernel_id=request["kernelId"])
-        except (ValueError, TypeError, AttributeError):
+        except Exception:
             pass
     page.on("response", receive)
     return state
@@ -365,6 +367,7 @@ async def inspect_existing_editor(page, key):
         except Exception:
             pass
     state = getattr(page, "_vibe_session", {})
+    snapshot["observed_status"] = state.get("status", "unknown") if isinstance(state, dict) else "unknown"
     source_url = state.get("draft", {}).get("blob", {}).get("sourceUrl") if isinstance(state, dict) else None
     if source_url:
         host = requests.utils.urlparse(source_url).hostname or ""
