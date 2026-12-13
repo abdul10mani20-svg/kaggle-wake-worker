@@ -1,4 +1,5 @@
 name: Start VibeVid worker
+run-name: ${{ inputs.inspect_existing && 'VibeVid diagnostics' || 'VibeVid worker' }} · account ${{ inputs.account }}
 on:
   workflow_dispatch:
     inputs:
