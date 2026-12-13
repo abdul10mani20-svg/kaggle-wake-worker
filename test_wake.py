@@ -3,6 +3,9 @@ from unittest.mock import patch, Mock, MagicMock, AsyncMock
 import wake
 
 class SessionTests(unittest.TestCase):
+    def test_fallback_origins_are_limited_to_actual_notebook_tunnels(self):
+        text = "https://same-engine.gradio.live https://same-engine.gradio.live.evil.com https://example.com https://worker.trycloudflare.com"
+        self.assertEqual(wake.alternative_origins(text), ["https://same-engine.gradio.live", "https://worker.trycloudflare.com"])
     def test_unknown_existing_status_preserves_tab_instead_of_new_gpu_or_queue_failure(self):
         self.assertTrue(wake.retain_unknown_existing(True, "unknown", 0, 25*60))
         self.assertFalse(wake.retain_unknown_existing(False, "unknown", 0, 25*60))
@@ -109,6 +112,13 @@ class SessionTests(unittest.TestCase):
             asyncio.run(wake.require_no_challenge(page))
 
 class RecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_alternate_origin_must_pass_private_health(self):
+        page = Mock(); frame = Mock(); frame.locator.return_value.inner_text = AsyncMock(return_value="https://same-engine.gradio.live")
+        page.frames = [frame]
+        with patch("wake.verify_worker", return_value=False):
+            self.assertIsNone(await wake.discover_existing_origin(page, "test-secret", "https://broken.ngrok-free.dev"))
+        with patch("wake.verify_worker", return_value=True):
+            self.assertEqual(await wake.discover_existing_origin(page, "test-secret", "https://broken.ngrok-free.dev"), "https://same-engine.gradio.live")
     async def test_relay_waits_for_existing_running_session_without_run_all(self):
         page = Mock()
         with patch("wake.session_status", new_callable=AsyncMock, return_value="RUNNING") as status, patch("wake.require_no_challenge", new_callable=AsyncMock), patch("wake.keep_tab_active", new_callable=AsyncMock):
@@ -184,6 +194,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         env["RESUME_EXISTING"] = "true" if resume_existing else "false"
         env["BOOTSTRAP_EXISTING"] = "true" if bootstrap_existing else "false"
         patches = [patch.dict(os.environ, env), patch("wake.async_playwright", return_value=manager),
+            patch("wake.discover_existing_origin", new_callable=AsyncMock, return_value=None),
             patch("wake.in_shift", return_value=True), patch("wake.restore_session", return_value=None),
             patch("wake.kernel_id_for", new_callable=AsyncMock, return_value=1), patch("wake.session_status", new_callable=AsyncMock, return_value="RUNNING" if resume_existing else "QUEUED"),
             patch("wake.require_no_challenge", new_callable=AsyncMock), patch("wake.keep_tab_active", new_callable=AsyncMock),
