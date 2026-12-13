@@ -494,6 +494,7 @@ async def run():
         last_phase = "unknown"
         resume_existing = os.environ.get("RESUME_EXISTING", "").lower() == "true"
         bootstrap_existing = os.environ.get("BOOTSTRAP_EXISTING", "").lower() == "true"
+        bootstrapped = False
         try:
             STAGE[0] = "sign in"
             if state is None and not fallback_cookies:
@@ -571,6 +572,7 @@ async def run():
                     if not resume_existing and not await wait_until_gpu_window(page):
                         return
                     await click_run_all(page, run_all)
+                    bootstrapped = True
             STAGE[0] = "wait for worker"
             # Editor preparation is not GPU allocation. The GPU queue budget begins after Run All,
             # otherwise a slow editor can exhaust it before the notebook gets a chance to execute.
@@ -603,6 +605,12 @@ async def run():
                         label = status.group(1) if status else "unknown"
                     except Exception:
                         pass
+                if resume_existing and bootstrap_existing and not bootstrapped and not already_ready and label.upper() == "RUNNING":
+                    # The GPU became RUNNING after the first check: bootstrap its idle cells once, never twice.
+                    if not await page.get_by_role("button", name=re.compile(r"stop (?:execution|all)|cancel run", re.I)).count():
+                        print("Existing GPU turned RUNNING later; starting its idle cells once.", flush=True)
+                        await click_run_all(page, run_all)
+                    bootstrapped = True
                 if resume_existing and boot_started is not None and time.monotonic() - boot_started >= BOOT_SECONDS and label.upper() == "RUNNING":
                     print("Existing GPU still running; retaining its tab during unconfirmed tunnel recovery.", flush=True)
                     await keep_worker_online(page, origin, secret, context, key, on_recovery=register_ready, kernel_id=kernel_id)
