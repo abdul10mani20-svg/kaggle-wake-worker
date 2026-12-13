@@ -36,7 +36,7 @@ permissions:
   contents: read
   actions: write
 concurrency:
-  group: vibevid-worker-${{ inputs.lane || 'a' }}
+  group: ${{ inputs.inspect_existing && format('vibevid-inspect-{0}', inputs.account) || format('vibevid-worker-{0}', inputs.lane || 'a') }}
   cancel-in-progress: false
 jobs:
   wake:
