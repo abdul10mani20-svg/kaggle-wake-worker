@@ -3,6 +3,11 @@ from unittest.mock import patch, Mock, MagicMock, AsyncMock
 import wake
 
 class SessionTests(unittest.TestCase):
+    def test_unknown_existing_status_preserves_tab_instead_of_new_gpu_or_queue_failure(self):
+        self.assertTrue(wake.retain_unknown_existing(True, "unknown", 0, 25*60))
+        self.assertFalse(wake.retain_unknown_existing(False, "unknown", 0, 25*60))
+        self.assertFalse(wake.retain_unknown_existing(True, "STOPPED", 0, 25*60))
+        self.assertFalse(wake.retain_unknown_existing(True, "unknown", 0, 24*60))
     def test_shift_runs_0845_to_2100_west_africa_time(self):
         self.assertFalse(wake.in_shift(7 * 60 + 44))
         self.assertTrue(wake.in_shift(7 * 60 + 45))
