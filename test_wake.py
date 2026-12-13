@@ -104,6 +104,30 @@ class SessionTests(unittest.TestCase):
             asyncio.run(wake.require_no_challenge(page))
 
 class RecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_observer_reads_editor_responses_without_issuing_requests(self):
+        import json
+        page = Mock()
+        state = wake.observe_session(page)
+        callback = page.on.call_args.args[1]
+        response = Mock(status=200, url="https://www.kaggle.com/api/i/kernels.KernelsService/GetOrCreateKernelSession")
+        response.request.post_data = json.dumps({"kernelId": 123})
+        response.json = AsyncMock(return_value={"sessionStatus": "RUNNING", "sessionId": "existing", "draft": {"blob": {}}})
+        await callback(response)
+        self.assertEqual(state["status"], "RUNNING")
+        self.assertEqual(state["kernel_id"], 123)
+        page.request.post.assert_not_called()
+
+    async def test_explicit_relay_refusal_retries_without_closing_the_tab(self):
+        clock = [wake.JOB_SECONDS - 45*60]
+        async def advance(_): clock[0] += 5*60
+        with patch("wake.STARTED", 0), patch("wake.utc_minutes", return_value=10*60), patch("wake.time.monotonic", side_effect=lambda: clock[0]), \
+             patch("wake.handoff_to_fresh_run", side_effect=[None, "handoff-retry"]) as dispatch, patch("wake.relay_ready", return_value=True), \
+             patch("wake.verify_worker", return_value=True), patch("wake.keep_tab_active", new_callable=AsyncMock) as keep, \
+             patch("wake.require_no_challenge", new_callable=AsyncMock), patch("wake.asyncio.sleep", side_effect=advance):
+            await wake.keep_worker_online(Mock(), "https://test.ngrok-free.dev", "test-key")
+        self.assertEqual(dispatch.call_count, 2)
+        keep.assert_awaited_once()
+
     async def _run_with_slow_editor(self, resume_existing=False, preserve_healthy=False, bootstrap_existing=False):
         from contextlib import ExitStack
         import asyncio
@@ -217,26 +241,37 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             await wake.keep_worker_online(Mock(), "https://test.ngrok-free.dev", "test-key", kernel_id=123)
         state.assert_awaited_once()
 
-    async def test_session_service_starts_boot_when_page_status_is_unknown(self):
-        response = Mock(status=200)
-        response.json = AsyncMock(return_value={"sessionStatus": "RUNNING"})
+    async def test_status_check_only_reads_fresh_same_notebook_observations(self):
         page = Mock()
-        page.context.cookies = AsyncMock(return_value=[])
-        page.request.post = AsyncMock(return_value=response)
-        label = await wake.session_status(page, 123)
-        boot = wake.startup_phase(label, 0, None, 600)
-        self.assertEqual(boot, 600)
-        self.assertEqual(wake.startup_phase("unknown", 0, boot, 32*60), 600)
+        page._vibe_session = {"status": "RUNNING", "kernel_id": 123, "at": 600}
+        page.locator.return_value.inner_text = AsyncMock(return_value="Notebook title Running tutorial")
+        with patch("wake.time.monotonic", return_value=600):
+            self.assertEqual(await wake.session_status(page, 123), "RUNNING")
+            self.assertEqual(await wake.session_status(page, 999), "unknown")
+        with patch("wake.time.monotonic", return_value=900):
+            self.assertEqual(await wake.session_status(page, 123), "unknown")
+        page.request.post.assert_not_called()
 
-    async def test_missing_session_and_acknowledged_cancel_are_stopped_but_empty_response_is_unknown(self):
-        response = Mock(status=200)
-        response.json = AsyncMock(side_effect=[{"draft": {"blob": {"id": 1}}}, {}, {"sessionStatus": "CANCEL_ACKNOWLEDGED"}])
+    async def test_missing_status_never_means_stopped(self):
         page = Mock()
-        page.context.cookies = AsyncMock(return_value=[])
-        page.request.post = AsyncMock(return_value=response)
-        self.assertEqual(await wake.session_status(page, 123), "STOPPED")
+        page._vibe_session = {"status": "unknown", "kernel_id": None, "at": 0}
+        page.locator.return_value.inner_text = AsyncMock(side_effect=["", "Session has stopped", "Session is starting"])
         self.assertEqual(await wake.session_status(page, 123), "unknown")
-        self.assertIn(await wake.session_status(page, 123), wake.STOPPED_STATES)
+        self.assertEqual(await wake.session_status(page, 123), "STOPPED")
+        self.assertEqual(await wake.session_status(page, 123), "STARTING")
+        page.request.post.assert_not_called()
+
+    async def test_healthy_receipt_without_healthy_ingress_does_not_yield_to_relay(self):
+        clock = [wake.JOB_SECONDS - 45 * 60]
+        async def advance(_): clock[0] += 5 * 60
+        with patch("wake.utc_minutes", return_value=10 * 60), patch("wake.STARTED", 0), \
+             patch("wake.time.monotonic", side_effect=lambda: clock[0]), \
+             patch("wake.handoff_to_fresh_run", return_value="handoff-unhealthy"), \
+             patch("wake.relay_ready", return_value=True), patch("wake.verify_worker", return_value=False), \
+             patch("wake.require_no_challenge", new_callable=AsyncMock), patch("wake.asyncio.sleep", side_effect=advance):
+            page = Mock(); page.locator.return_value.inner_text = AsyncMock(return_value="Session is running")
+            await wake.keep_worker_online(page, "https://test.ngrok-free.dev", "test-key")
+        self.assertGreaterEqual(clock[0], wake.JOB_SECONDS - wake.HANDOFF_MARGIN_SECONDS)
 
     async def test_replacement_gets_more_than_25_minutes_to_confirm(self):
         from unittest.mock import AsyncMock
@@ -262,10 +297,10 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
              patch("wake.time.monotonic", return_value=wake.JOB_SECONDS - 20 * 60), \
              patch("wake.handoff_to_fresh_run", return_value="handoff-ack"), \
              patch("wake.relay_ready", return_value=True) as receipt, \
-             patch("wake.verify_worker") as health:
+             patch("wake.verify_worker", return_value=True) as health:
             await wake.keep_worker_online(Mock(), "https://test.ngrok-free.dev", "test-key")
             receipt.assert_called_once_with("handoff-ack", "test-key")
-            health.assert_not_called()
+            health.assert_called_once_with("https://test.ngrok-free.dev", "test-key")
 
     async def test_night_stop_uses_the_normal_session_stop_control(self):
         from unittest.mock import AsyncMock
