@@ -336,23 +336,63 @@ async def kernel_id_for(page, slug):
     return data["id"]
 
 
-async def session_status(page, kernel_id):
-    """The top-level page can say neither Queued nor Running while its iframe executes. Read the
-    authoritative session status instead; never interpret a missing page label as allocation failure."""
-    try:
-        cookies = {c["name"]: c["value"] for c in await page.context.cookies("https://www.kaggle.com/")}
-        response = await page.request.post("https://www.kaggle.com/api/i/kernels.KernelsService/GetOrCreateKernelSession",
-            headers={"content-type": "application/json", "x-xsrf-token": cookies.get("XSRF-TOKEN", "")},
-            data=json.dumps({"kernelId": kernel_id}))
-        if response.status == 200:
+def observe_session(page):
+    """Observe responses the signed-in editor already requested; never call a create-session RPC."""
+    state = {"status": "unknown", "at": 0, "kernel_id": None}
+    async def receive(response):
+        if response.status != 200 or "/api/i/kernels.KernelsService/" not in response.url:
+            return
+        try:
+            request = json.loads(response.request.post_data or "{}")
             data = await response.json()
+            if isinstance(data.get("draft"), dict):
+                state["draft"] = data["draft"]
             status = data.get("sessionStatus")
-            if isinstance(status, str) and status:
-                return status
-            if isinstance(data.get("draft"), dict) and isinstance(data["draft"].get("blob"), dict) and not data.get("sessionId"):
-                return "STOPPED"
-    except Exception:
-        pass
+            if isinstance(status, str) and status.upper() in {"RUNNING", "STARTING", "QUEUED", *STOPPED_STATES} and isinstance(request.get("kernelId"), int):
+                state.update(status=status.upper(), at=time.monotonic(), kernel_id=request["kernelId"])
+        except (ValueError, TypeError, AttributeError):
+            pass
+    page.on("response", receive)
+    return state
+
+
+async def inspect_existing_editor(page, key):
+    """Encrypted diagnostic capture on the existing account; no cell execution or lifecycle RPC."""
+    snapshot = {"frames": [], "notebook": None}
+    for frame in page.frames:
+        try:
+            snapshot["frames"].append((await frame.locator("body").inner_text())[-200000:])
+        except Exception:
+            pass
+    state = getattr(page, "_vibe_session", {})
+    source_url = state.get("draft", {}).get("blob", {}).get("sourceUrl") if isinstance(state, dict) else None
+    if source_url:
+        host = requests.utils.urlparse(source_url).hostname or ""
+        if source_url.startswith("https://") and host.endswith((".googleapis.com", ".kaggleusercontent.com", ".googleusercontent.com")):
+            response = await page.request.get(source_url)
+            if response.status == 200:
+                snapshot["notebook"] = await response.json()
+    path = Path(os.environ["RUNNER_TEMP"]) / "vibevid-diagnostics.enc"
+    path.write_bytes(bytes(session_box(key).encrypt(json.dumps(snapshot).encode())))
+    path.chmod(0o600)
+    print("Existing editor diagnostics encrypted; no GPU or cells started or stopped.", flush=True)
+
+
+async def session_status(page, kernel_id):
+    """Strictly read-only: fresh same-notebook observations or explicit visible session labels.
+    Missing information is unknown, never proof of shutdown or permission to start another GPU."""
+    state = getattr(page, "_vibe_session", None)
+    if isinstance(state, dict) and state.get("kernel_id") == kernel_id and 0 <= time.monotonic() - state.get("at", 0) < 120:
+        return state["status"]
+    text = await page.locator("body").inner_text()
+    if re.search(r"session (?:has )?(?:stopped|terminated|expired)|session ended", text, re.I):
+        return "STOPPED"
+    if re.search(r"session (?:is )?running", text, re.I):
+        return "RUNNING"
+    if re.search(r"session (?:is )?starting", text, re.I):
+        return "STARTING"
+    if re.search(r"session (?:is )?queued", text, re.I):
+        return "QUEUED"
     return "unknown"
 
 
@@ -437,19 +477,26 @@ async def _keep_worker_online(page, origin, secret, context=None, key=None, on_r
     last_save = 0.0
     handed = False
     replacement = None
+    next_handoff_attempt = 0
     while True:
         remaining = JOB_SECONDS - (time.monotonic() - STARTED)
         if not in_shift(utc_minutes()):
             print("Shift ended at 9:00 PM West Africa Time; closing the notebook until tomorrow.", flush=True)
             return
-        if not handed and should_request_handoff(remaining, shift_seconds_left(utc_minutes())):
-            replacement = await asyncio.to_thread(handoff_to_fresh_run)
+        if not handed and time.monotonic() >= next_handoff_attempt and should_request_handoff(remaining, shift_seconds_left(utc_minutes())):
+            try:
+                replacement = await asyncio.to_thread(handoff_to_fresh_run)
+            except requests.RequestException:
+                # A timeout may mean GitHub accepted the dispatch. Never dispatch a duplicate blindly.
+                handed = True
+                replacement = None
+            next_handoff_attempt = time.monotonic() + 5 * 60
             print("Relay run requested; keeping this tab open until it takes over." if replacement
                   else "Could not start a relay run; the watchdog will restart the engine if it stops.", flush=True)
-            handed = True
+            handed = handed or bool(replacement)
         if replacement:
             try:
-                if await asyncio.to_thread(relay_ready, replacement, secret):
+                if await asyncio.to_thread(relay_ready, replacement, secret) and await asyncio.to_thread(verify_worker, origin, secret):
                     print("Replacement runner confirmed on the same notebook; handing over now.", flush=True)
                     return
             except (requests.RequestException, ValueError, KeyError):
@@ -517,6 +564,7 @@ async def run():
             await context.add_cookies(fallback_cookies)
             print("Using the saved browser session for this account.", flush=True)
         page = await context.new_page()
+        page._vibe_session = observe_session(page)
         authenticated = False
         registered = False
         already_ready = False
@@ -524,6 +572,7 @@ async def run():
         last_phase = "unknown"
         resume_existing = os.environ.get("RESUME_EXISTING", "").lower() == "true"
         bootstrap_existing = os.environ.get("BOOTSTRAP_EXISTING", "").lower() == "true"
+        inspect_existing = os.environ.get("INSPECT_EXISTING", "").lower() == "true"
         bootstrapped = False
         try:
             STAGE[0] = "sign in"
@@ -547,6 +596,11 @@ async def run():
                 raise RuntimeError("Notebook not found")
             if "/account/login" in page.url or await page.get_by_role("button", name=re.compile(r"^sign in$", re.I)).count():
                 raise ApprovalRequired("Session needs account-owner approval")
+            if inspect_existing:
+                run_all = page.get_by_role("button", name=re.compile(r"\brun all$", re.I))
+                await run_all.first.wait_for(timeout=120000)
+                await inspect_existing_editor(page, key)
+                return
             STAGE[0] = "find Run All"
             run_all = page.get_by_role("button", name=re.compile(r"\brun all$", re.I))
             try:
@@ -656,7 +710,7 @@ async def run():
             # Saving the refreshed session must never hide the real outcome or abort the run.
             if authenticated:
                 await save_session(context, key)
-            if (not registered and not already_ready) or not in_shift(utc_minutes()):
+            if not inspect_existing and ((not registered and not already_ready) or not in_shift(utc_minutes())):
                 stopped = not authenticated and not resume_existing
                 if authenticated:
                     if not resume_existing or last_phase.upper() in {"QUEUED", "STARTING"} or not in_shift(utc_minutes()):
