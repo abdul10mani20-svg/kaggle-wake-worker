@@ -109,6 +109,13 @@ class SessionTests(unittest.TestCase):
             asyncio.run(wake.require_no_challenge(page))
 
 class RecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_relay_waits_for_existing_running_session_without_run_all(self):
+        page = Mock()
+        with patch("wake.session_status", new_callable=AsyncMock, return_value="RUNNING") as status, patch("wake.require_no_challenge", new_callable=AsyncMock), patch("wake.keep_tab_active", new_callable=AsyncMock):
+            await wake.wait_for_relay_editor(page, 123)
+        status.assert_awaited_once_with(page, 123)
+        page.request.post.assert_not_called()
+        page.get_by_role.assert_not_called()
     async def test_observer_reads_editor_responses_without_issuing_requests(self):
         import json
         page = Mock()
@@ -180,7 +187,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             patch("wake.in_shift", return_value=True), patch("wake.restore_session", return_value=None),
             patch("wake.kernel_id_for", new_callable=AsyncMock, return_value=1), patch("wake.session_status", new_callable=AsyncMock, return_value="RUNNING" if resume_existing else "QUEUED"),
             patch("wake.require_no_challenge", new_callable=AsyncMock), patch("wake.keep_tab_active", new_callable=AsyncMock),
-            patch("wake.ensure_internet", new_callable=AsyncMock, return_value=True), patch("wake.wait_for_editor", side_effect=editor),
+            patch("wake.ensure_internet", new_callable=AsyncMock, return_value=True), patch("wake.wait_for_editor", side_effect=editor), patch("wake.wait_for_relay_editor", side_effect=editor),
             patch("wake.wait_until_gpu_window", new_callable=AsyncMock, return_value=True),
             patch("wake.verify_worker", side_effect=[True] if preserve_healthy else [False, False, False, True]),
             patch("wake.requests.post", return_value=response), patch("wake.save_session", new_callable=AsyncMock),
