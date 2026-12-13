@@ -414,6 +414,7 @@ async def run():
                     pass
                 raise
             authenticated = True
+            allocation_started = time.monotonic()
             try:
                 already_ready = await asyncio.to_thread(verify_worker, origin, secret)
             except (requests.RequestException, ValueError):
@@ -433,11 +434,13 @@ async def run():
                 if not await stop.count():
                     await click_run_all(page, run_all)
             STAGE[0] = "wait for worker"
-            deadline = time.monotonic() + WAIT_SECONDS
-            allocation_started = time.monotonic()
+            deadline = allocation_started + WAIT_SECONDS
             boot_started = None
             last_save = 0.0
             while time.monotonic() < deadline:
+                if not in_shift(utc_minutes()):
+                    print("Shift ended during startup; closing the notebook until tomorrow.", flush=True)
+                    return
                 await require_no_challenge(page)
                 await keep_tab_active(page)
                 try:
