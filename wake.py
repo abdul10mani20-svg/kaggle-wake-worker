@@ -6,6 +6,7 @@ import json
 import os
 import re
 import time
+import uuid
 import zipfile
 from pathlib import Path
 
@@ -20,12 +21,14 @@ POLL_SECONDS = 20
 EDITOR_READY_SECONDS = QUEUE_GIVE_UP_SECONDS
 DRAFT_STALL_SECONDS = QUEUE_GIVE_UP_SECONDS
 JOB_SECONDS = 330 * 60  # includes a margin for dependency installation and artifact upload
-HANDOFF_MARGIN_SECONDS = 8 * 60
+HANDOFF_MARGIN_SECONDS = 2 * 60
 TUNNEL_SILENCE_SECONDS = 20 * 60
 SESSION_SAVE_SECONDS = 5 * 60
-HANDOFF_LEAD_SECONDS = 25 * 60  # start the relay run early so both tabs overlap before this job ends
+STOPPED_STATES = {"STOPPED", "COMPLETE", "FAILED", "CANCEL_ACKNOWLEDGED"}
+HANDOFF_LEAD_SECONDS = 50 * 60  # includes replacement setup + editor allocation and acknowledgement margin
 SHIFT_START_UTC_MIN = 7 * 60 + 45  # 08:45 West Africa Time
 SHIFT_END_UTC_MIN = 20 * 60        # 21:00 West Africa Time
+GPU_START_UTC_MIN = max(SHIFT_START_UTC_MIN, SHIFT_END_UTC_MIN - 12 * 60)
 SLOTS = {str(n) for n in range(1, 13)}
 STARTED = time.monotonic()
 
@@ -48,6 +51,11 @@ def in_shift(minutes):
 
 def shift_seconds_left(minutes):
     return max(0, SHIFT_END_UTC_MIN - minutes) * 60
+
+
+def should_request_handoff(remaining, shift_left):
+    # Even a short tail before 21:00 needs a relay when it outlasts this runner's safe exit time.
+    return HANDOFF_MARGIN_SECONDS < remaining < HANDOFF_LEAD_SECONDS and shift_left > remaining - HANDOFF_MARGIN_SECONDS
 
 
 def artifact_name(slug):
@@ -199,6 +207,30 @@ async def keep_tab_active(page):
         print("Keep-alive step skipped: " + type(error).__name__, flush=True)
 
 
+async def stop_notebook_for_night(page, reason="overnight rest"):
+    """Use Kaggle's normal stop control at the shift boundary; never restart or reclaim a session."""
+    try:
+        stop = page.get_by_role("button", name=re.compile(r"^stop session$", re.I))
+        if await stop.count():
+            await stop.first.click(timeout=10000)
+        else:
+            await page.get_by_role("button", name="Run", exact=True).click(timeout=10000)
+            stop = page.get_by_role("menuitem", name=re.compile(r"^stop session$", re.I))
+            if not await stop.count():
+                await page.keyboard.press("Escape")
+                print("No stop control available; closing the notebook for overnight rest.", flush=True)
+                return False
+            await stop.first.click(timeout=10000)
+        confirm = page.get_by_role("dialog").get_by_role("button", name=re.compile(r"^stop(?: session)?$", re.I))
+        if await confirm.count():
+            await confirm.first.click(timeout=10000)
+            print(f"Kaggle stop-session control pressed for {reason}.", flush=True)
+        return True
+    except Exception as error:
+        print("Overnight stop could not be confirmed: " + type(error).__name__, flush=True)
+        return False
+
+
 async def internet_menu_state(page):
     """Open Settings and report 'on', 'off' or None; leaves the menu open."""
     await page.get_by_text("Settings", exact=True).first.click(timeout=15000)
@@ -260,7 +292,7 @@ async def wait_for_editor(page, run_all):
         await keep_tab_active(page)
         try:
             text = await page.locator("body").inner_text()
-            starting = re.search(r"draft session starting|connecting to (?:the )?kernel|loading editor", text, re.I)
+            starting = re.search(r"draft session starting|connecting to (?:the )?kernel|loading editor|editor\s+loading", text, re.I)
             if not starting and await run_all.first.is_enabled():
                 return
             if starting and re.search(r"draft session starting", text, re.I):
@@ -276,6 +308,60 @@ async def wait_for_editor(page, run_all):
             pass
         await asyncio.sleep(10)
     raise QueueStalled("Editor allocation was not confirmed; Run All not attempted")
+
+
+async def wait_until_gpu_window(page):
+    """Prepare at 8:45 WAT, but do not spend the 12-hour GPU session before 9:00 WAT."""
+    while True:
+        minutes = utc_minutes()
+        if not in_shift(minutes): return False
+        if minutes >= GPU_START_UTC_MIN: return True
+        await keep_tab_active(page)
+        await asyncio.sleep(POLL_SECONDS)
+
+
+async def kernel_id_for(page, slug):
+    """Resolve this notebook through the same authenticated service that the Kaggle editor uses."""
+    cookies = {c["name"]: c["value"] for c in await page.context.cookies("https://www.kaggle.com/")}
+    user, name = slug.split("/")
+    response = await page.request.post("https://www.kaggle.com/api/i/kernels.KernelsService/GetKernel",
+        headers={"content-type": "application/json", "x-xsrf-token": cookies.get("XSRF-TOKEN", "")},
+        data=json.dumps({"username": user, "slug": name}))
+    if response.status != 200:
+        raise RuntimeError("Notebook identity could not be confirmed")
+    data = await response.json()
+    if not isinstance(data.get("id"), int):
+        raise RuntimeError("Notebook identity is missing")
+    return data["id"]
+
+
+async def session_status(page, kernel_id):
+    """The top-level page can say neither Queued nor Running while its iframe executes. Read the
+    authoritative session status instead; never interpret a missing page label as allocation failure."""
+    try:
+        cookies = {c["name"]: c["value"] for c in await page.context.cookies("https://www.kaggle.com/")}
+        response = await page.request.post("https://www.kaggle.com/api/i/kernels.KernelsService/GetOrCreateKernelSession",
+            headers={"content-type": "application/json", "x-xsrf-token": cookies.get("XSRF-TOKEN", "")},
+            data=json.dumps({"kernelId": kernel_id}))
+        if response.status == 200:
+            data = await response.json()
+            status = data.get("sessionStatus")
+            if isinstance(status, str) and status:
+                return status
+            if isinstance(data.get("draft"), dict) and isinstance(data["draft"].get("blob"), dict) and not data.get("sessionId"):
+                return "STOPPED"
+    except Exception:
+        pass
+    return "unknown"
+
+
+def record_runner_outcome(slug, secret, stopped):
+    response = requests.post(os.environ["REGISTER_URL"],
+        headers={"Authorization": "Bearer " + secret},
+        json={"status": "offline" if stopped else "waking", "kernel_slug": slug,
+              "runner_request_id": os.environ["STARTUP_REQUEST_ID"], "runner_outcome": "stopped" if stopped else "unknown"},
+        timeout=20, allow_redirects=False)
+    response.raise_for_status()
 
 
 async def click_run_all(page, run_all, attempts=4):
@@ -298,44 +384,67 @@ def handoff_to_fresh_run():
     if not token or not repo:
         return False
     headers = {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"}
+    request_id = "handoff-" + str(uuid.uuid4())
     response = requests.post(f"https://api.github.com/repos/{repo}/actions/workflows/wake.yml/dispatches", headers=headers,
         json={"ref": os.environ.get("GITHUB_REF_NAME", "main"),
-              "inputs": {"account": os.environ["ACCOUNT_SLOT"], "request_id": "handoff-" + str(int(time.time())),
-                         "lane": "b" if os.environ.get("RELAY_LANE", "a") == "a" else "a"}}, timeout=20)
-    return response.status_code == 204
+              "inputs": {"account": os.environ["ACCOUNT_SLOT"], "request_id": request_id,
+                         "lane": "b" if os.environ.get("RELAY_LANE", "a") == "a" else "a", "resume_existing": "true"}}, timeout=20)
+    return request_id if response.status_code == 204 else None
 
 
-async def keep_worker_online(page, origin, secret, context=None, key=None):
+def relay_ready(request_id, secret):
+    """A successful dispatch is not a handoff; require a matching private readiness receipt."""
+    response = requests.get(os.environ["REGISTER_URL"], headers={"Authorization": "Bearer " + secret},
+        params={"request_id": request_id, "kernel_slug": os.environ["NOTEBOOK_SLUG"]}, timeout=10,
+        allow_redirects=False)
+    return response.status_code == 200 and response.json().get("ready") is True
+
+
+async def keep_worker_online(page, origin, secret, context=None, key=None, on_recovery=None, kernel_id=None):
     """Stay with the open notebook while the worker runs: closing the tab lets Kaggle reclaim the session."""
     unhealthy_since = None
     last_note = 0.0
     last_save = 0.0
     handed = False
+    replacement = None
     while True:
         remaining = JOB_SECONDS - (time.monotonic() - STARTED)
         if not in_shift(utc_minutes()):
             print("Shift ended at 9:00 PM West Africa Time; closing the notebook until tomorrow.", flush=True)
             return
-        if not handed and remaining < HANDOFF_LEAD_SECONDS and shift_seconds_left(utc_minutes()) > remaining + 10 * 60:
-            handed = await asyncio.to_thread(handoff_to_fresh_run)
-            print("Relay run requested; keeping this tab open until it takes over." if handed
+        if not handed and should_request_handoff(remaining, shift_seconds_left(utc_minutes())):
+            replacement = await asyncio.to_thread(handoff_to_fresh_run)
+            print("Relay run requested; keeping this tab open until it takes over." if replacement
                   else "Could not start a relay run; the watchdog will restart the engine if it stops.", flush=True)
             handed = True
+        if replacement:
+            try:
+                if await asyncio.to_thread(relay_ready, replacement, secret):
+                    print("Replacement runner confirmed on the same notebook; handing over now.", flush=True)
+                    return
+            except (requests.RequestException, ValueError, KeyError):
+                pass
         if remaining < HANDOFF_MARGIN_SECONDS:
-            print("Leaving the notebook to the relay run before the job limit.", flush=True)
+            print("Runner limit approaching; replacement is unconfirmed. Closing before GitHub stops this job.", flush=True)
             return
-        if not handed:
+        if not replacement:
             await keep_tab_active(page)  # after the relay opens the editor, never reload to reclaim it
         try:
             healthy = await asyncio.to_thread(verify_worker, origin, secret)
         except (requests.RequestException, ValueError):
             healthy = False
+        if healthy and on_recovery is not None and not replacement:
+            await asyncio.to_thread(on_recovery)
+            on_recovery = None
         now = time.monotonic()
         unhealthy_since = None if healthy else (now if unhealthy_since is None else unhealthy_since)
         if context is not None and key and now - last_save >= SESSION_SAVE_SECONDS:
             await save_session(context, key)
             last_save = now
         if unhealthy_since is not None and now - unhealthy_since >= TUNNEL_SILENCE_SECONDS:
+            if kernel_id is not None and (await session_status(page, kernel_id)).upper() in STOPPED_STATES:
+                print("Kaggle confirms the session ended; no account switching attempted.", flush=True)
+                return
             text = await page.locator("body").inner_text()
             if re.search(r"session (?:has )?(?:stopped|terminated|expired)|session ended", text, re.I):
                 print("Kaggle confirms the session ended; no account switching attempted.", flush=True)
@@ -379,6 +488,11 @@ async def run():
             print("Using the saved browser session for this account.", flush=True)
         page = await context.new_page()
         authenticated = False
+        registered = False
+        already_ready = False
+        kernel_id = None
+        last_phase = "unknown"
+        resume_existing = os.environ.get("RESUME_EXISTING", "").lower() == "true"
         try:
             STAGE[0] = "sign in"
             if state is None and not fallback_cookies:
@@ -414,10 +528,30 @@ async def run():
                     pass
                 raise
             authenticated = True
+            kernel_id = await kernel_id_for(page, slug)
             try:
                 already_ready = await asyncio.to_thread(verify_worker, origin, secret)
             except (requests.RequestException, ValueError):
                 already_ready = False
+            if resume_existing and not already_ready:
+                phase = await session_status(page, kernel_id)
+                if phase.upper() in STOPPED_STATES:
+                    print("Existing session is stopped; no new GPU was started.", flush=True)
+                    return
+                if phase.upper() not in {"RUNNING", "STARTING", "QUEUED"}:
+                    raise RuntimeError("Existing session could not be confirmed; no new GPU was started")
+            def register_ready():
+                nonlocal registered
+                response = requests.post(os.environ["REGISTER_URL"],
+                    headers={"Authorization": "Bearer " + secret},
+                    json={"status": "online", "worker_url": origin, "runner_request_id": os.environ["STARTUP_REQUEST_ID"], "kernel_slug": slug}, timeout=20, allow_redirects=False)
+                response.raise_for_status()
+                if response.json().get("ok") is not True:
+                    raise RuntimeError("Worker registration was not accepted")
+                registered = True
+            if already_ready:
+                STAGE[0] = "verify relay editor"
+                await wait_for_editor(page, run_all)
             if not already_ready:
                 STAGE[0] = "check internet"
                 if not await ensure_internet(page):
@@ -429,15 +563,24 @@ async def run():
                     raise RuntimeError("Notebook Internet could not be confirmed")
                 STAGE[0] = "click Run All"
                 # Do not restart a notebook that is already executing.
-                stop = page.get_by_role("button", name=re.compile(r"stop (?:session|execution|all)|cancel run", re.I))
-                if not await stop.count():
+                # "Stop session" only means a container is allocated, not that its cells are executing.
+                stop = page.get_by_role("button", name=re.compile(r"stop (?:execution|all)|cancel run", re.I))
+                if not resume_existing and not await stop.count():
+                    STAGE[0] = "wait for daytime GPU window"
+                    if not await wait_until_gpu_window(page):
+                        return
                     await click_run_all(page, run_all)
             STAGE[0] = "wait for worker"
-            deadline = time.monotonic() + WAIT_SECONDS
+            # Editor preparation is not GPU allocation. The GPU queue budget begins after Run All,
+            # otherwise a slow editor can exhaust it before the notebook gets a chance to execute.
             allocation_started = time.monotonic()
+            deadline = allocation_started + WAIT_SECONDS
             boot_started = None
             last_save = 0.0
             while time.monotonic() < deadline:
+                if not in_shift(utc_minutes()):
+                    print("Shift ended during startup; closing the notebook until tomorrow.", flush=True)
+                    return
                 await require_no_challenge(page)
                 await keep_tab_active(page)
                 try:
@@ -445,21 +588,24 @@ async def run():
                 except (requests.RequestException, ValueError):
                     ready = False
                 if ready:
-                    response = await asyncio.to_thread(requests.post, os.environ["REGISTER_URL"],
-                        headers={"Authorization": "Bearer " + secret},
-                        json={"status": "online", "worker_url": origin}, timeout=20, allow_redirects=False)
-                    response.raise_for_status()
-                    if response.json().get("ok") is not True:
-                        raise RuntimeError("Worker registration was not accepted")
+                    already_ready = True
+                    await asyncio.to_thread(register_ready)
                     print("Private worker health and registration confirmed.", flush=True)
                     STAGE[0] = "keep worker online"
-                    await keep_worker_online(page, origin, secret, context, key)
+                    await keep_worker_online(page, origin, secret, context, key, kernel_id=kernel_id)
                     return
-                try:
-                    status = re.search(r"(Session (?:is )?[Ss]tarting|Queued|Running|Session (?:stopped|failed|error)[^\n]*)", await page.locator("body").inner_text())
-                except Exception:
-                    status = None
-                label = status.group(1) if status else "unknown"
+                label = await session_status(page, kernel_id)
+                last_phase = label
+                if label == "unknown":
+                    try:
+                        status = re.search(r"(Session (?:is )?[Ss]tarting|Queued|Running|Session (?:stopped|failed|error)[^\n]*)", await page.locator("body").inner_text())
+                        label = status.group(1) if status else "unknown"
+                    except Exception:
+                        pass
+                if resume_existing and boot_started is not None and time.monotonic() - boot_started >= BOOT_SECONDS and label.upper() == "RUNNING":
+                    print("Existing GPU still running; retaining its tab during unconfirmed tunnel recovery.", flush=True)
+                    await keep_worker_online(page, origin, secret, context, key, on_recovery=register_ready, kernel_id=kernel_id)
+                    return
                 boot_started = startup_phase(label, allocation_started, boot_started, time.monotonic())
                 if time.monotonic() - last_save >= SESSION_SAVE_SECONDS:
                     await save_session(context, key)
@@ -471,6 +617,17 @@ async def run():
             # Saving the refreshed session must never hide the real outcome or abort the run.
             if authenticated:
                 await save_session(context, key)
+            if (not registered and not already_ready) or not in_shift(utc_minutes()):
+                stopped = not authenticated and not resume_existing
+                if authenticated:
+                    if not resume_existing or last_phase.upper() in {"QUEUED", "STARTING"} or not in_shift(utc_minutes()):
+                        await stop_notebook_for_night(page, "failed startup" if in_shift(utc_minutes()) else "overnight rest")
+                    if kernel_id is not None:
+                        stopped = (await session_status(page, kernel_id)).upper() in STOPPED_STATES
+                try:
+                    await asyncio.to_thread(record_runner_outcome, slug, secret, stopped)
+                except Exception:
+                    print("Runner outcome could not be saved; no session closure is assumed.", flush=True)
             try:
                 await browser.close()
             except Exception:

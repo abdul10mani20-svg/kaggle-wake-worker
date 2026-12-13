@@ -17,6 +17,11 @@ on:
         options: ['a', 'b']
         default: 'a'
         required: false
+      resume_existing:
+        description: Recover the same existing session without starting another GPU
+        type: boolean
+        default: false
+        required: false
 permissions:
   contents: read
   actions: write
@@ -49,6 +54,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPOSITORY: ${{ github.repository }}
           RELAY_LANE: ${{ inputs.lane || 'a' }}
+          RESUME_EXISTING: ${{ inputs.resume_existing }}
         run: python wake.py
       - name: Preserve encrypted session
         if: always() && env.SESSION_ARTIFACT != ''
