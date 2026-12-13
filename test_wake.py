@@ -1,4 +1,5 @@
 import unittest
+import os
 from unittest.mock import patch, Mock, MagicMock, AsyncMock
 import wake
 
@@ -249,6 +250,13 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         with patch("wake.STARTED", 0), patch("wake.utc_minutes", return_value=10*60), patch("wake.time.monotonic", side_effect=lambda: clock[0]), patch("wake.verify_worker", return_value=True), patch("wake.require_no_challenge", new_callable=AsyncMock), patch("wake.keep_tab_active", new_callable=AsyncMock), patch("wake.asyncio.sleep", side_effect=advance):
             await wake.keep_worker_online(Mock(), "https://test.ngrok-free.dev", "test-key", on_recovery=callback)
         callback.assert_called_once()
+
+    async def test_healthy_runner_refreshes_same_account_recovery_registration(self):
+        clock = [0]
+        async def advance(_): clock[0] = wake.JOB_SECONDS - 60
+        with patch.dict(os.environ, {"REGISTER_URL": "https://studio.example/api/public/worker/register"}), patch("wake.STARTED", 0), patch("wake.utc_minutes", return_value=10*60), patch("wake.time.monotonic", side_effect=lambda: clock[0]), patch("wake.verify_worker", return_value=True), patch("wake.recover_origin") as recovery, patch("wake.require_no_challenge", new_callable=AsyncMock), patch("wake.keep_tab_active", new_callable=AsyncMock), patch("wake.asyncio.sleep", side_effect=advance):
+            await wake.keep_worker_online(Mock(), "https://test.gradio.live", "test-key")
+        recovery.assert_called_once_with("https://test.gradio.live", "test-key")
 
     async def test_failed_relay_dispatch_keeps_the_original_tab_active(self):
         clock = [wake.JOB_SECONDS - 45*60]
