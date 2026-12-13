@@ -403,6 +403,18 @@ async def session_status(page, kernel_id):
     return "unknown"
 
 
+async def wait_for_relay_editor(page, kernel_id):
+    """A relay observes the existing RUNNING session; it never allocates a fresh draft via Run All."""
+    deadline = time.monotonic() + EDITOR_READY_SECONDS
+    while time.monotonic() < deadline:
+        await require_no_challenge(page)
+        await keep_tab_active(page)
+        if (await session_status(page, kernel_id)).upper() == "RUNNING":
+            return
+        await asyncio.sleep(POLL_SECONDS)
+    raise QueueStalled("Existing relay session could not be confirmed; no GPU or cells started")
+
+
 def record_runner_outcome(slug, secret, stopped):
     response = requests.post(os.environ["REGISTER_URL"],
         headers={"Authorization": "Bearer " + secret},
@@ -649,7 +661,7 @@ async def run():
                 registered = True
             if already_ready:
                 STAGE[0] = "verify relay editor"
-                await wait_for_editor(page, run_all)
+                await wait_for_relay_editor(page, kernel_id)
             if not already_ready:
                 STAGE[0] = "check internet"
                 if not await ensure_internet(page):
