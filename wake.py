@@ -13,7 +13,7 @@ from pathlib import Path
 
 import requests
 from nacl.secret import SecretBox
-from playwright.async_api import async_playwright
+from playwright.async_api import async_playwright, expect
 
 QUEUE_GIVE_UP_SECONDS = 25 * 60
 BOOT_SECONDS = 40 * 60
@@ -601,7 +601,9 @@ async def run():
                 raise ApprovalRequired("Session needs account-owner approval")
             if inspect_existing:
                 run_all = page.get_by_role("button", name=re.compile(r"\brun all$", re.I))
-                await run_all.first.wait_for(timeout=120000)
+                await expect(run_all.first).to_be_enabled(timeout=120000)
+                await expect(page.get_by_role("button", name=re.compile(r"Editor\s+Loading", re.I))).to_have_count(0, timeout=120000)
+                await expect(page.get_by_role("textbox").first).to_be_visible(timeout=120000)
                 await inspect_existing_editor(page, key)
                 return
             STAGE[0] = "find Run All"
