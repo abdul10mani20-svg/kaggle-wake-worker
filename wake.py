@@ -493,6 +493,7 @@ async def run():
         kernel_id = None
         last_phase = "unknown"
         resume_existing = os.environ.get("RESUME_EXISTING", "").lower() == "true"
+        bootstrap_existing = os.environ.get("BOOTSTRAP_EXISTING", "").lower() == "true"
         try:
             STAGE[0] = "sign in"
             if state is None and not fallback_cookies:
@@ -565,9 +566,9 @@ async def run():
                 # Do not restart a notebook that is already executing.
                 # "Stop session" only means a container is allocated, not that its cells are executing.
                 stop = page.get_by_role("button", name=re.compile(r"stop (?:execution|all)|cancel run", re.I))
-                if not resume_existing and not await stop.count():
+                if not await stop.count() and (not resume_existing or (bootstrap_existing and (await session_status(page, kernel_id)).upper() == "RUNNING")):
                     STAGE[0] = "wait for daytime GPU window"
-                    if not await wait_until_gpu_window(page):
+                    if not resume_existing and not await wait_until_gpu_window(page):
                         return
                     await click_run_all(page, run_all)
             STAGE[0] = "wait for worker"

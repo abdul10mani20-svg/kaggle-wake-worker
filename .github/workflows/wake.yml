@@ -22,6 +22,11 @@ on:
         type: boolean
         default: false
         required: false
+      bootstrap_existing:
+        description: Initialize idle cells only if this existing GPU has never had a healthy engine
+        type: boolean
+        default: false
+        required: false
 permissions:
   contents: read
   actions: write
@@ -55,6 +60,7 @@ jobs:
           GH_REPOSITORY: ${{ github.repository }}
           RELAY_LANE: ${{ inputs.lane || 'a' }}
           RESUME_EXISTING: ${{ inputs.resume_existing }}
+          BOOTSTRAP_EXISTING: ${{ inputs.bootstrap_existing }}
         run: python wake.py
       - name: Preserve encrypted session
         if: always() && env.SESSION_ARTIFACT != ''
