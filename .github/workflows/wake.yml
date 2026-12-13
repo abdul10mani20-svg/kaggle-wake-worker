@@ -5,17 +5,23 @@ on:
       account:
         description: Configured account slot
         type: choice
-        options: ['1', '2', '3', '4', '5', '6']
+        options: ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12']
         required: true
       request_id:
         description: Startup receipt identifier
         type: string
         required: true
+      lane:
+        description: Relay lane; a handoff run uses the other lane so it can overlap the run it replaces
+        type: choice
+        options: ['a', 'b']
+        default: 'a'
+        required: false
 permissions:
   contents: read
   actions: write
 concurrency:
-  group: vibevid-single-worker
+  group: vibevid-worker-${{ inputs.lane || 'a' }}
   cancel-in-progress: false
 jobs:
   wake:
@@ -34,8 +40,6 @@ jobs:
         env:
           ACCOUNT_SLOT: ${{ inputs.account }}
           STARTUP_REQUEST_ID: ${{ inputs.request_id }}
-          KAGGLE_EMAIL: ${{ secrets[format('KAGGLE_ACCOUNT_{0}_EMAIL', inputs.account)] }}
-          KAGGLE_PASSWORD: ${{ secrets[format('KAGGLE_ACCOUNT_{0}_PASSWORD', inputs.account)] }}
           KAGGLE_COOKIES: ${{ secrets[format('KAGGLE_ACCOUNT_{0}_COOKIES', inputs.account)] }}
           NOTEBOOK_SLUG: ${{ vars[format('NOTEBOOK_SLUG_{0}', inputs.account)] }}
           WORKER_ORIGIN: ${{ secrets[format('WORKER_ORIGIN_{0}', inputs.account)] }}
@@ -44,12 +48,13 @@ jobs:
           SESSION_ENCRYPTION_KEY: ${{ secrets.ENGINE_SESSION_ENCRYPTION_KEY }}
           GH_TOKEN: ${{ github.token }}
           GH_REPOSITORY: ${{ github.repository }}
+          RELAY_LANE: ${{ inputs.lane || 'a' }}
         run: python wake.py
       - name: Preserve encrypted session
-        if: always()
+        if: always() && env.SESSION_ARTIFACT != ''
         uses: actions/upload-artifact@v4
         with:
-          name: session-${{ inputs.account }}
+          name: ${{ env.SESSION_ARTIFACT || format('session-unused-{0}', github.run_id) }}
           path: ${{ runner.temp }}/vibevid-session.enc
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 90

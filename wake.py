@@ -13,15 +13,20 @@ import requests
 from nacl.secret import SecretBox
 from playwright.async_api import async_playwright
 
-WAIT_SECONDS = 340 * 60  # Kaggle's shared T4 x2 queue can exceed two hours; keep our place instead of re-queuing
+QUEUE_GIVE_UP_SECONDS = 25 * 60
+BOOT_SECONDS = 40 * 60
+WAIT_SECONDS = QUEUE_GIVE_UP_SECONDS + BOOT_SECONDS
 POLL_SECONDS = 20
-EDITOR_READY_SECONDS = 8 * 60  # "Draft session starting..." must finish before Run All does anything
-# A queued request that never moves past "Queued" ends the run so the watchdog can try the next account.
-QUEUE_GIVE_UP_SECONDS = int(os.environ.get("QUEUE_GIVE_UP_MINUTES", "90")) * 60
-DRAFT_STALL_SECONDS = 4 * 60  # "Draft session starting..." that never finishes means this account is stuck
-JOB_SECONDS = 345 * 60  # stay a little under the 350-minute job limit
-HANDOFF_MARGIN_SECONDS = 8 * 60  # hand the open tab to a fresh run before this one is stopped
-UNHEALTHY_CHECKS_TO_STOP = 6  # about two minutes of failed health checks means the session is gone
+EDITOR_READY_SECONDS = QUEUE_GIVE_UP_SECONDS
+DRAFT_STALL_SECONDS = QUEUE_GIVE_UP_SECONDS
+JOB_SECONDS = 330 * 60  # includes a margin for dependency installation and artifact upload
+HANDOFF_MARGIN_SECONDS = 8 * 60
+TUNNEL_SILENCE_SECONDS = 20 * 60
+SESSION_SAVE_SECONDS = 5 * 60
+HANDOFF_LEAD_SECONDS = 25 * 60  # start the relay run early so both tabs overlap before this job ends
+SHIFT_START_UTC_MIN = 7 * 60 + 45  # 08:45 West Africa Time
+SHIFT_END_UTC_MIN = 20 * 60        # 21:00 West Africa Time
+SLOTS = {str(n) for n in range(1, 13)}
 STARTED = time.monotonic()
 
 class ApprovalRequired(Exception):
@@ -30,6 +35,27 @@ class ApprovalRequired(Exception):
 
 class QueueStalled(Exception):
     pass
+
+
+def utc_minutes(now=None):
+    now = now or time.gmtime()
+    return now.tm_hour * 60 + now.tm_min
+
+
+def in_shift(minutes):
+    return SHIFT_START_UTC_MIN <= minutes < SHIFT_END_UTC_MIN
+
+
+def shift_seconds_left(minutes):
+    return max(0, SHIFT_END_UTC_MIN - minutes) * 60
+
+
+def artifact_name(slug):
+    """Sessions are stored per Kaggle username, so a reassigned slot never restores another account."""
+    user = slug.split("/")[0].lower()
+    if not re.fullmatch(r"[a-z0-9_-]+", user):
+        raise ValueError("Invalid notebook configuration")
+    return "kaggle-session-" + user
 
 
 def notebook_url(slug):
@@ -84,12 +110,13 @@ def decode_session(data, key):
     return validate_state(json.loads(session_box(key).decrypt(data)))
 
 
-def restore_session(slot, key):
+def restore_session(name, key):
     token, repo = os.environ["GH_TOKEN"], os.environ["GH_REPOSITORY"]
     headers = {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"}
     response = requests.get(f"https://api.github.com/repos/{repo}/actions/artifacts", headers=headers,
-                            params={"name": f"session-{slot}", "per_page": 10}, timeout=20)
-    response.raise_for_status()
+                            params={"name": name, "per_page": 10}, timeout=20)
+    if not response.ok:
+        return None
     for artifact in response.json().get("artifacts", []):
         if artifact.get("expired"):
             continue
@@ -110,36 +137,33 @@ def restore_session(slot, key):
 
 async def require_no_challenge(page):
     text = await page.locator("body").inner_text()
-    if re.search(r"verify (?:you are human|your identity)|check your email|verification code|unusual activity|confirm.*sign.in|complete.*captcha", text, re.I):
+    if re.search(r"verify (?:you are human|your identity)|check your email|verification code|unusual activity|confirm.*sign.in|complete.*captcha|suspended|banned", text, re.I):
         raise ApprovalRequired("Account verification is required; no bypass attempted")
 
 
-async def login(page, email, password):
-    await page.goto("https://www.kaggle.com/account/login", wait_until="domcontentloaded")
-    await require_no_challenge(page)
-    await page.wait_for_timeout(3000)
+async def save_session(context, key):
+    """Checkpoint encrypted state locally; the workflow uploads it when this job ends."""
     try:
-        names = await page.locator("button, a[role=button]").all_inner_texts()
-        print("Login page buttons: " + " | ".join(n.strip()[:40] for n in names[:15] if n.strip()), flush=True)
-        print("Login page title: " + (await page.title())[:80], flush=True)
-    except Exception:
-        pass
-    email_option = page.get_by_role("button", name=re.compile(r"^(sign in with )?email$", re.I))
-    if await email_option.count():
-        await email_option.first.click()
-    await page.get_by_role("textbox", name=re.compile("email", re.I)).fill(email)
-    await page.locator('input[type="password"]').fill(password)
-    await page.get_by_role("button", name=re.compile(r"^sign in$", re.I)).click()
-    await page.wait_for_timeout(5000)
-    try:
-        body = await page.locator("body").inner_text()
-        hints = re.findall(r"(?i)(invalid[^.\n]{0,60}|incorrect[^.\n]{0,60}|captcha[^.\n]{0,40}|verif[^.\n]{0,60}|robot[^.\n]{0,40}|password[^.\n]{0,40})", body)
-        print("After sign-in: still on login page=" + str("/account/login" in page.url) + "; notes: " + " | ".join(h[:70] for h in hints[:6]), flush=True)
-    except Exception:
-        pass
-    await require_no_challenge(page)
-    if "/account/login" in page.url:
-        raise ApprovalRequired("Sign-in was not accepted")
+        encrypted = encode_session(await context.storage_state(), key)
+        folder = Path(os.environ["RUNNER_TEMP"])
+        temporary = folder / "vibevid-session.tmp"
+        temporary.write_bytes(encrypted)
+        temporary.chmod(0o600)
+        temporary.replace(folder / "vibevid-session.enc")
+    except Exception as error:
+        print("Could not checkpoint session: " + type(error).__name__, flush=True)
+
+
+def startup_phase(label, started, boot_started, now):
+    """Allocation and execution get separate budgets; unknown status never resets either."""
+    running = label.lower() == "running"
+    if boot_started is None and running:
+        boot_started = now
+    if boot_started is None and now - started >= QUEUE_GIVE_UP_SECONDS:
+        raise QueueStalled("GPU allocation was not confirmed within the queue window")
+    if boot_started is not None and now - boot_started >= BOOT_SECONDS:
+        raise RuntimeError("Worker boot exceeded its separate execution window")
+    return boot_started
 
 
 def verify_worker(origin, secret):
@@ -162,13 +186,6 @@ async def keep_tab_active(page):
     editor stays connected, visible and active. Dismiss Kaggle prompts that pause the session."""
     try:
         await page.bring_to_front()
-        await page.evaluate("""() => {
-            try { Object.defineProperty(document, 'visibilityState', {get: () => 'visible', configurable: true});
-                  Object.defineProperty(document, 'hidden', {get: () => false, configurable: true}); } catch (e) {}
-            window.dispatchEvent(new Event('focus')); document.dispatchEvent(new Event('visibilitychange'));
-        }""")
-        box = page.viewport_size or {"width": 1280, "height": 720}
-        await page.mouse.move(200 + int(time.time()) % 400, 300 + int(time.time()) % 200, steps=5)
         for label in (r"^ok, got it$", r"^reconnect$", r"^i'?m still here$", r"^continue$", r"^resume$", r"^keep session$"):
             button = page.get_by_role("button", name=re.compile(label, re.I))
             if await button.count():
@@ -258,7 +275,7 @@ async def wait_for_editor(page, run_all):
         except Exception:
             pass
         await asyncio.sleep(10)
-    print("Editor still starting after the wait; trying Run All anyway.", flush=True)
+    raise QueueStalled("Editor allocation was not confirmed; Run All not attempted")
 
 
 async def click_run_all(page, run_all, attempts=4):
@@ -275,52 +292,83 @@ async def click_run_all(page, run_all, attempts=4):
 
 
 def handoff_to_fresh_run():
-    """GitHub stops a job after 350 minutes; start the next run for this account so the tab stays open."""
+    """GitHub stops a job after 350 minutes; start the next run for this account on the other relay lane,
+    so it opens the same notebook while this tab is still open."""
     token, repo = os.environ.get("GH_TOKEN"), os.environ.get("GH_REPOSITORY")
     if not token or not repo:
         return False
     headers = {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"}
     response = requests.post(f"https://api.github.com/repos/{repo}/actions/workflows/wake.yml/dispatches", headers=headers,
         json={"ref": os.environ.get("GITHUB_REF_NAME", "main"),
-              "inputs": {"account": os.environ["ACCOUNT_SLOT"], "request_id": "handoff-" + str(int(time.time()))}}, timeout=20)
+              "inputs": {"account": os.environ["ACCOUNT_SLOT"], "request_id": "handoff-" + str(int(time.time())),
+                         "lane": "b" if os.environ.get("RELAY_LANE", "a") == "a" else "a"}}, timeout=20)
     return response.status_code == 204
 
 
-async def keep_worker_online(page, origin, secret):
+async def keep_worker_online(page, origin, secret, context=None, key=None):
     """Stay with the open notebook while the worker runs: closing the tab lets Kaggle reclaim the session."""
-    failures = 0
+    unhealthy_since = None
     last_note = 0.0
+    last_save = 0.0
+    handed = False
     while True:
         remaining = JOB_SECONDS - (time.monotonic() - STARTED)
-        if remaining < HANDOFF_MARGIN_SECONDS:
-            handed = await asyncio.to_thread(handoff_to_fresh_run)
-            print("Handing the open session to a fresh run before the job limit." if handed
-                  else "Could not start a follow-up run; the watchdog will restart the engine if it stops.", flush=True)
+        if not in_shift(utc_minutes()):
+            print("Shift ended at 9:00 PM West Africa Time; closing the notebook until tomorrow.", flush=True)
             return
-        await keep_tab_active(page)
+        if not handed and remaining < HANDOFF_LEAD_SECONDS and shift_seconds_left(utc_minutes()) > remaining + 10 * 60:
+            handed = await asyncio.to_thread(handoff_to_fresh_run)
+            print("Relay run requested; keeping this tab open until it takes over." if handed
+                  else "Could not start a relay run; the watchdog will restart the engine if it stops.", flush=True)
+            handed = True
+        if remaining < HANDOFF_MARGIN_SECONDS:
+            print("Leaving the notebook to the relay run before the job limit.", flush=True)
+            return
+        if not handed:
+            await keep_tab_active(page)  # after the relay opens the editor, never reload to reclaim it
         try:
             healthy = await asyncio.to_thread(verify_worker, origin, secret)
         except (requests.RequestException, ValueError):
             healthy = False
-        failures = 0 if healthy else failures + 1
-        if failures >= UNHEALTHY_CHECKS_TO_STOP:
-            print("Worker stopped answering health checks; ending so the watchdog can start another account.", flush=True)
-            return
+        now = time.monotonic()
+        unhealthy_since = None if healthy else (now if unhealthy_since is None else unhealthy_since)
+        if context is not None and key and now - last_save >= SESSION_SAVE_SECONDS:
+            await save_session(context, key)
+            last_save = now
+        if unhealthy_since is not None and now - unhealthy_since >= TUNNEL_SILENCE_SECONDS:
+            text = await page.locator("body").inner_text()
+            if re.search(r"session (?:has )?(?:stopped|terminated|expired)|session ended", text, re.I):
+                print("Kaggle confirms the session ended; no account switching attempted.", flush=True)
+                return
+            print("Tunnel unavailable; retaining the notebook because termination is unconfirmed.", flush=True)
+        await require_no_challenge(page)
         if time.monotonic() - last_note > 15 * 60:
             last_note = time.monotonic()
-            print(f"Worker online; keeping the notebook tab open ({int(remaining / 60)} minutes left in this run).", flush=True)
+            print(f"Worker health {'confirmed' if healthy else 'unavailable'}; keeping the notebook tab open ({int(remaining / 60)} minutes left in this run).", flush=True)
         await asyncio.sleep(POLL_SECONDS)
 
 
 async def run():
     slot = os.environ["ACCOUNT_SLOT"]
-    if slot not in {"1", "2", "3", "4", "5", "6"}:
+    if slot not in SLOTS:
         raise ValueError("Unsupported account slot")
-    url = notebook_url(os.environ["NOTEBOOK_SLUG"])
+    if not in_shift(utc_minutes()):
+        print("Outside the 8:45 AM–9:00 PM West Africa Time shift; not starting.", flush=True)
+        return
+    slug = os.environ["NOTEBOOK_SLUG"]
+    url = notebook_url(slug)
+    session_name = artifact_name(slug)
+    if os.environ.get("GITHUB_ENV"):
+        with open(os.environ["GITHUB_ENV"], "a") as env_file:
+            env_file.write(f"SESSION_ARTIFACT={session_name}\n")
     key, secret = os.environ["SESSION_ENCRYPTION_KEY"], os.environ["WORKER_REGISTER_SECRET"]
     origin = os.environ["WORKER_ORIGIN"].rstrip("/")
     STAGE[0] = "restore session"
-    state = await asyncio.to_thread(restore_session, slot, key)
+    try:
+        state = await asyncio.to_thread(restore_session, session_name, key)
+    except (requests.RequestException, ValueError, KeyError):
+        state = None
+        print("Encrypted artifact unavailable; using configured authorized session if present.", flush=True)
     fallback = os.environ.get("KAGGLE_COOKIES", "")
     fallback_cookies = normalize_cookies(json.loads(fallback)) if fallback else None
     async with async_playwright() as playwright:
@@ -330,39 +378,28 @@ async def run():
             await context.add_cookies(fallback_cookies)
             print("Using the saved browser session for this account.", flush=True)
         page = await context.new_page()
-        # The page must never look backgrounded: Kaggle drops idle or hidden queued sessions back.
-        await page.add_init_script("Object.defineProperty(document,'visibilityState',{get:()=>'visible'});Object.defineProperty(document,'hidden',{get:()=>false});")
         authenticated = False
         try:
             STAGE[0] = "sign in"
             if state is None and not fallback_cookies:
-                await login(page, os.environ["KAGGLE_EMAIL"], os.environ["KAGGLE_PASSWORD"])
-            if state is None and fallback_cookies:
+                raise ApprovalRequired("No authorized saved session is configured")
+            await page.goto("https://www.kaggle.com/me", wait_until="domcontentloaded")
+            await require_no_challenge(page)
+            if "/account/login" in page.url and state is not None and fallback_cookies:
+                await context.clear_cookies()
+                await context.add_cookies(fallback_cookies)
                 await page.goto("https://www.kaggle.com/me", wait_until="domcontentloaded")
-                await page.wait_for_timeout(2000)
-                if "/account/login" in page.url:
-                    print("Kaggle rejected the saved browser session (signed out or expired). Export this account's cookies again.", flush=True)
-                    raise ApprovalRequired("Saved session rejected")
-                print("Saved browser session accepted by Kaggle.", flush=True)
+                await require_no_challenge(page)
+            if "/account/login" in page.url:
+                raise ApprovalRequired("Saved session rejected; account-owner approval required")
+            if page.url.rstrip("/").split("/")[-1].lower() != slug.split("/")[0].lower():
+                raise ApprovalRequired("Saved session belongs to a different account")
             await page.goto(url + "/edit", wait_until="domcontentloaded")
             await require_no_challenge(page)
             if "We can't find that page" in await page.locator("body").inner_text():
                 print("Kaggle says the notebook page does not exist for this account.", flush=True)
                 raise RuntimeError("Notebook not found")
             if "/account/login" in page.url or await page.get_by_role("button", name=re.compile(r"^sign in$", re.I)).count():
-                if fallback_cookies and state is None:
-                    print("Kaggle did not accept the saved browser session; trying the saved email sign-in.", flush=True)
-                try:
-                    await login(page, os.environ["KAGGLE_EMAIL"], os.environ["KAGGLE_PASSWORD"])
-                except ApprovalRequired:
-                    # Existing, authorized fallback only. Never solve or conceal a challenge.
-                    if not fallback_cookies or state is None:
-                        raise
-                    await context.clear_cookies()
-                    await context.add_cookies(fallback_cookies)
-                await page.goto(url + "/edit", wait_until="domcontentloaded")
-                await require_no_challenge(page)
-            if "/account/login" in page.url:
                 raise ApprovalRequired("Session needs account-owner approval")
             STAGE[0] = "find Run All"
             run_all = page.get_by_role("button", name=re.compile(r"\brun all$", re.I))
@@ -383,11 +420,13 @@ async def run():
                 already_ready = False
             if not already_ready:
                 STAGE[0] = "check internet"
-                await ensure_internet(page)  # as soon as the editor loads, even if the draft is slow
+                if not await ensure_internet(page):
+                    raise RuntimeError("Notebook Internet could not be confirmed")
                 STAGE[0] = "wait for editor"
                 await wait_for_editor(page, run_all)
                 STAGE[0] = "check internet"
-                await ensure_internet(page)
+                if not await ensure_internet(page):
+                    raise RuntimeError("Notebook Internet could not be confirmed")
                 STAGE[0] = "click Run All"
                 # Do not restart a notebook that is already executing.
                 stop = page.get_by_role("button", name=re.compile(r"stop (?:session|execution|all)|cancel run", re.I))
@@ -395,7 +434,9 @@ async def run():
                     await click_run_all(page, run_all)
             STAGE[0] = "wait for worker"
             deadline = time.monotonic() + WAIT_SECONDS
-            queued_since = None
+            allocation_started = time.monotonic()
+            boot_started = None
+            last_save = 0.0
             while time.monotonic() < deadline:
                 await require_no_challenge(page)
                 await keep_tab_active(page)
@@ -412,31 +453,24 @@ async def run():
                         raise RuntimeError("Worker registration was not accepted")
                     print("Private worker health and registration confirmed.", flush=True)
                     STAGE[0] = "keep worker online"
-                    await keep_worker_online(page, origin, secret)
+                    await keep_worker_online(page, origin, secret, context, key)
                     return
                 try:
                     status = re.search(r"(Session (?:is )?[Ss]tarting|Queued|Running|Session (?:stopped|failed|error)[^\n]*)", await page.locator("body").inner_text())
                 except Exception:
                     status = None
                 label = status.group(1) if status else "unknown"
-                if label == "Queued":
-                    queued_since = queued_since or time.monotonic()
-                    if time.monotonic() - queued_since > QUEUE_GIVE_UP_SECONDS:
-                        print("Kaggle kept this account queued too long; ending so the next account can be tried.", flush=True)
-                        raise QueueStalled("Queue did not move")
-                else:
-                    queued_since = None
+                boot_started = startup_phase(label, allocation_started, boot_started, time.monotonic())
+                if time.monotonic() - last_save >= SESSION_SAVE_SECONDS:
+                    await save_session(context, key)
+                    last_save = time.monotonic()
                 print(f"Kaggle status: {label}; waiting for verified worker readiness; {int((deadline-time.monotonic())/60)} minutes remaining.", flush=True)
                 await asyncio.sleep(POLL_SECONDS)
             raise RuntimeError("Worker was not ready within the startup window")
         finally:
             # Saving the refreshed session must never hide the real outcome or abort the run.
             if authenticated:
-                try:
-                    encrypted = encode_session(await context.storage_state(), key)
-                    Path(os.environ["RUNNER_TEMP"], "vibevid-session.enc").write_bytes(encrypted)
-                except Exception as error:
-                    print("Could not save the refreshed session: " + type(error).__name__, flush=True)
+                await save_session(context, key)
             try:
                 await browser.close()
             except Exception:
