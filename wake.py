@@ -389,6 +389,48 @@ def retain_unknown_existing(resume_existing, label, allocation_started, now):
     return resume_existing and label == "unknown" and now - allocation_started >= QUEUE_GIVE_UP_SECONDS
 
 
+def can_repair_notebook(resume_existing, already_ready, status, session_id):
+    """Only a confirmed stopped fresh start edits source; unknown is never permission."""
+    return not resume_existing and not already_ready and status.upper() in STOPPED_STATES and not session_id
+
+
+async def repair_before_fresh_start(page, slug, kernel_id, resume_existing, already_ready):
+    state = getattr(page, "_vibe_session", {})
+    status = await session_status(page, kernel_id)
+    if not can_repair_notebook(resume_existing, already_ready, status, state.get("session_id")):
+        print("Notebook repair deferred: preserving active or unconfirmed session.", flush=True)
+        return False
+    from import_notebook import save_prepared_source, wait_for_saved_source
+    blob = state.get("draft", {}).get("blob", {})
+    source_url = blob.get("sourceUrl", "")
+    host = requests.utils.urlparse(source_url).hostname or ""
+    if not source_url.startswith("https://") or not host.endswith((".googleapis.com", ".kaggleusercontent.com", ".googleusercontent.com")):
+        raise RuntimeError("Trusted notebook source unavailable; repair did not run")
+    original = await page.request.get(source_url)
+    if original.status != 200:
+        raise RuntimeError("Notebook source unavailable; repair did not run")
+    register = os.environ["REGISTER_URL"]
+    response = await asyncio.to_thread(requests.post, register.rsplit("/", 1)[0] + "/prepare",
+        headers={"Authorization": "Bearer " + os.environ["WORKER_REGISTER_SECRET"]},
+        json={"slot": int(os.environ["ACCOUNT_SLOT"]), "slug": slug, "source": json.dumps(await original.json())}, timeout=30, allow_redirects=False)
+    if response.status_code != 200:
+        raise RuntimeError("Notebook preparation not accepted; source unchanged")
+    path = Path(os.environ["RUNNER_TEMP"]) / "vibevid-prepared.ipynb"
+    path.write_text(response.json()["source"])
+    path.chmod(0o600)
+    try:
+        if not can_repair_notebook(resume_existing, already_ready, await session_status(page, kernel_id), state.get("session_id")):
+            raise RuntimeError("Notebook session changed during preparation; source unchanged")
+        await save_prepared_source(page, slug.split("/")[0], str(path))
+        await page.goto(notebook_url(slug) + "/edit", wait_until="domcontentloaded")
+        await expect(page.get_by_role("button", name="Run All", exact=True)).to_be_visible()
+        await wait_for_saved_source(page, slug.split("/")[0], str(path))
+        print("Selected account notebook repairs saved and verified; no cells executed.", flush=True)
+        return True
+    finally:
+        path.unlink(missing_ok=True)
+
+
 async def inspect_existing_editor(page, key):
     """Encrypted diagnostic capture on the existing account; no cell execution or lifecycle RPC."""
     snapshot = {"frames": [], "notebook": None}
@@ -712,6 +754,8 @@ async def run():
                 STAGE[0] = "verify relay editor"
                 await wait_for_relay_editor(page, kernel_id)
             if not already_ready:
+                STAGE[0] = "prepare isolated notebook repair"
+                await repair_before_fresh_start(page, slug, kernel_id, resume_existing, already_ready)
                 STAGE[0] = "check internet"
                 if not await ensure_internet(page):
                     raise RuntimeError("Notebook Internet could not be confirmed")
