@@ -27,6 +27,11 @@ on:
         type: boolean
         default: false
         required: false
+      inspect_existing:
+        description: Capture encrypted diagnostics only; never start or stop GPU cells
+        type: boolean
+        default: false
+        required: false
 permissions:
   contents: read
   actions: write
@@ -61,6 +66,7 @@ jobs:
           RELAY_LANE: ${{ inputs.lane || 'a' }}
           RESUME_EXISTING: ${{ inputs.resume_existing }}
           BOOTSTRAP_EXISTING: ${{ inputs.bootstrap_existing }}
+          INSPECT_EXISTING: ${{ inputs.inspect_existing }}
         run: python wake.py
       - name: Preserve encrypted session
         if: always() && env.SESSION_ARTIFACT != ''
@@ -70,3 +76,11 @@ jobs:
           path: ${{ runner.temp }}/vibevid-session.enc
           if-no-files-found: ignore
           retention-days: 90
+      - name: Preserve encrypted diagnostics
+        if: always() && inputs.inspect_existing
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-diagnostics-${{ github.run_id }}
+          path: ${{ runner.temp }}/vibevid-diagnostics.enc
+          if-no-files-found: error
+          retention-days: 1
