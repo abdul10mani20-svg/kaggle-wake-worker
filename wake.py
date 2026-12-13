@@ -6,6 +6,7 @@ import json
 import os
 import re
 import time
+import uuid
 import zipfile
 from pathlib import Path
 
@@ -199,6 +200,30 @@ async def keep_tab_active(page):
         print("Keep-alive step skipped: " + type(error).__name__, flush=True)
 
 
+async def stop_notebook_for_night(page):
+    """Use Kaggle's normal stop control at the shift boundary; never restart or reclaim a session."""
+    try:
+        stop = page.get_by_role("button", name=re.compile(r"^stop session$", re.I))
+        if await stop.count():
+            await stop.first.click(timeout=10000)
+        else:
+            await page.get_by_role("button", name="Run", exact=True).click(timeout=10000)
+            stop = page.get_by_role("menuitem", name=re.compile(r"^stop session$", re.I))
+            if not await stop.count():
+                await page.keyboard.press("Escape")
+                print("No stop control available; closing the notebook for overnight rest.", flush=True)
+                return False
+            await stop.first.click(timeout=10000)
+        confirm = page.get_by_role("dialog").get_by_role("button", name=re.compile(r"^stop(?: session)?$", re.I))
+        if await confirm.count():
+            await confirm.first.click(timeout=10000)
+        print("Kaggle stop-session control pressed for overnight rest.", flush=True)
+        return True
+    except Exception as error:
+        print("Overnight stop could not be confirmed: " + type(error).__name__, flush=True)
+        return False
+
+
 async def internet_menu_state(page):
     """Open Settings and report 'on', 'off' or None; leaves the menu open."""
     await page.get_by_text("Settings", exact=True).first.click(timeout=15000)
@@ -298,11 +323,20 @@ def handoff_to_fresh_run():
     if not token or not repo:
         return False
     headers = {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"}
+    request_id = "handoff-" + str(uuid.uuid4())
     response = requests.post(f"https://api.github.com/repos/{repo}/actions/workflows/wake.yml/dispatches", headers=headers,
         json={"ref": os.environ.get("GITHUB_REF_NAME", "main"),
-              "inputs": {"account": os.environ["ACCOUNT_SLOT"], "request_id": "handoff-" + str(int(time.time())),
+              "inputs": {"account": os.environ["ACCOUNT_SLOT"], "request_id": request_id,
                          "lane": "b" if os.environ.get("RELAY_LANE", "a") == "a" else "a"}}, timeout=20)
-    return response.status_code == 204
+    return request_id if response.status_code == 204 else None
+
+
+def relay_ready(request_id, secret):
+    """A successful dispatch is not a handoff; require a matching private readiness receipt."""
+    response = requests.get(os.environ["REGISTER_URL"], headers={"Authorization": "Bearer " + secret},
+        params={"request_id": request_id, "kernel_slug": os.environ["NOTEBOOK_SLUG"]}, timeout=10,
+        allow_redirects=False)
+    return response.status_code == 200 and response.json().get("ready") is True
 
 
 async def keep_worker_online(page, origin, secret, context=None, key=None):
@@ -311,18 +345,26 @@ async def keep_worker_online(page, origin, secret, context=None, key=None):
     last_note = 0.0
     last_save = 0.0
     handed = False
+    replacement = None
     while True:
         remaining = JOB_SECONDS - (time.monotonic() - STARTED)
         if not in_shift(utc_minutes()):
             print("Shift ended at 9:00 PM West Africa Time; closing the notebook until tomorrow.", flush=True)
             return
         if not handed and remaining < HANDOFF_LEAD_SECONDS and shift_seconds_left(utc_minutes()) > remaining + 10 * 60:
-            handed = await asyncio.to_thread(handoff_to_fresh_run)
-            print("Relay run requested; keeping this tab open until it takes over." if handed
+            replacement = await asyncio.to_thread(handoff_to_fresh_run)
+            print("Relay run requested; keeping this tab open until it takes over." if replacement
                   else "Could not start a relay run; the watchdog will restart the engine if it stops.", flush=True)
             handed = True
+        if replacement:
+            try:
+                if await asyncio.to_thread(relay_ready, replacement, secret):
+                    print("Replacement runner confirmed on the same notebook; handing over now.", flush=True)
+                    return
+            except (requests.RequestException, ValueError, KeyError):
+                pass
         if remaining < HANDOFF_MARGIN_SECONDS:
-            print("Leaving the notebook to the relay run before the job limit.", flush=True)
+            print("Runner limit approaching; replacement is unconfirmed. Closing before GitHub stops this job.", flush=True)
             return
         if not handed:
             await keep_tab_active(page)  # after the relay opens the editor, never reload to reclaim it
@@ -419,6 +461,9 @@ async def run():
                 already_ready = await asyncio.to_thread(verify_worker, origin, secret)
             except (requests.RequestException, ValueError):
                 already_ready = False
+            if already_ready:
+                STAGE[0] = "verify relay editor"
+                await wait_for_editor(page, run_all)
             if not already_ready:
                 STAGE[0] = "check internet"
                 if not await ensure_internet(page):
@@ -450,7 +495,7 @@ async def run():
                 if ready:
                     response = await asyncio.to_thread(requests.post, os.environ["REGISTER_URL"],
                         headers={"Authorization": "Bearer " + secret},
-                        json={"status": "online", "worker_url": origin}, timeout=20, allow_redirects=False)
+                        json={"status": "online", "worker_url": origin, "runner_request_id": os.environ["STARTUP_REQUEST_ID"], "kernel_slug": slug}, timeout=20, allow_redirects=False)
                     response.raise_for_status()
                     if response.json().get("ok") is not True:
                         raise RuntimeError("Worker registration was not accepted")
@@ -474,6 +519,8 @@ async def run():
             # Saving the refreshed session must never hide the real outcome or abort the run.
             if authenticated:
                 await save_session(context, key)
+                if not in_shift(utc_minutes()):
+                    await stop_notebook_for_night(page)
             try:
                 await browser.close()
             except Exception:
