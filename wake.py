@@ -525,6 +525,7 @@ async def _keep_worker_online(page, origin, secret, context=None, key=None, on_r
     replacement = None
     next_handoff_attempt = 0
     next_origin_check = 0
+    next_registration = 0
     while True:
         remaining = JOB_SECONDS - (time.monotonic() - STARTED)
         if not in_shift(utc_minutes()):
@@ -571,6 +572,11 @@ async def _keep_worker_online(page, origin, secret, context=None, key=None, on_r
             await asyncio.to_thread(on_recovery)
             on_recovery = None
         now = time.monotonic()
+        if healthy and not replacement and os.environ.get("REGISTER_URL") and now >= next_registration:
+            next_registration = now + 5 * 60
+            try: await asyncio.to_thread(recover_origin, origin, secret)
+            except (requests.RequestException, ValueError):
+                print("Same-account readiness refresh unavailable; retaining the healthy engine.", flush=True)
         unhealthy_since = None if healthy else (now if unhealthy_since is None else unhealthy_since)
         if context is not None and key and now - last_save >= SESSION_SAVE_SECONDS:
             await save_session(context, key)
