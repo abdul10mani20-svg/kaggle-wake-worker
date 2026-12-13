@@ -358,6 +358,10 @@ def observe_session(page):
     return state
 
 
+def retain_unknown_existing(resume_existing, label, allocation_started, now):
+    return resume_existing and label == "unknown" and now - allocation_started >= QUEUE_GIVE_UP_SECONDS
+
+
 async def inspect_existing_editor(page, key):
     """Encrypted diagnostic capture on the existing account; no cell execution or lifecycle RPC."""
     snapshot = {"frames": [], "notebook": None}
@@ -600,11 +604,14 @@ async def run():
             if "/account/login" in page.url or await page.get_by_role("button", name=re.compile(r"^sign in$", re.I)).count():
                 raise ApprovalRequired("Session needs account-owner approval")
             if inspect_existing:
+                STAGE[0] = "inspect loaded editor"
                 run_all = page.get_by_role("button", name=re.compile(r"\brun all$", re.I))
-                await expect(run_all.first).to_be_enabled(timeout=120000)
-                await expect(page.get_by_role("button", name=re.compile(r"Editor\s+Loading", re.I))).to_have_count(0, timeout=120000)
-                await expect(page.get_by_role("textbox").first).to_be_visible(timeout=120000)
-                await inspect_existing_editor(page, key)
+                try:
+                    await expect(run_all.first).to_be_enabled(timeout=120000)
+                    await expect(page.get_by_role("button", name=re.compile(r"Editor\s+Loading", re.I))).to_have_count(0, timeout=120000)
+                    await expect(page.get_by_role("textbox").first).to_be_visible(timeout=120000)
+                finally:
+                    await inspect_existing_editor(page, key)
                 return
             STAGE[0] = "find Run All"
             run_all = page.get_by_role("button", name=re.compile(r"\brun all$", re.I))
@@ -630,7 +637,7 @@ async def run():
                     print("Existing session is stopped; no new GPU was started.", flush=True)
                     return
                 if phase.upper() not in {"RUNNING", "STARTING", "QUEUED"}:
-                    raise RuntimeError("Existing session could not be confirmed; no new GPU was started")
+                    print("Existing session status unavailable; retaining this same notebook without starting a GPU.", flush=True)
             def register_ready():
                 nonlocal registered
                 response = requests.post(os.environ["REGISTER_URL"],
@@ -700,6 +707,10 @@ async def run():
                         print("Existing GPU turned RUNNING later; starting its idle cells once.", flush=True)
                         await click_run_all(page, run_all)
                     bootstrapped = True
+                if boot_started is None and retain_unknown_existing(resume_existing, label, allocation_started, time.monotonic()):
+                    print("Existing GPU status remains unknown; retaining its tab without starting or stopping cells.", flush=True)
+                    await keep_worker_online(page, origin, secret, context, key, on_recovery=register_ready, kernel_id=kernel_id)
+                    return
                 if resume_existing and boot_started is not None and time.monotonic() - boot_started >= BOOT_SECONDS and label.upper() == "RUNNING":
                     print("Existing GPU still running; retaining its tab during unconfirmed tunnel recovery.", flush=True)
                     await keep_worker_online(page, origin, secret, context, key, on_recovery=register_ready, kernel_id=kernel_id)
