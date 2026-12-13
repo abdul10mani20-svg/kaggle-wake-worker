@@ -187,6 +187,33 @@ def verify_worker(origin, secret):
     return isinstance(health, dict) and isinstance(health.get("version"), int) and health["version"] >= 1 and health.get("heartbeat") is True
 
 
+def alternative_origins(text):
+    """Only trusted tunnel links printed by this already-authenticated notebook; never arbitrary hosts."""
+    return sorted(set(re.findall(r"https://[a-zA-Z0-9-]+\.(?:gradio\.live|trycloudflare\.com)(?![a-zA-Z0-9.-])", text)))
+
+
+async def discover_existing_origin(page, secret, current):
+    frames = page.frames
+    if not isinstance(frames, list): return None
+    for frame in frames:
+        try:
+            text = await frame.locator("body").inner_text()
+            for origin in alternative_origins(text):
+                if origin != current and await asyncio.to_thread(verify_worker, origin, secret):
+                    return origin
+        except Exception:
+            pass
+    return None
+
+
+def recover_origin(origin, secret):
+    response = requests.post(os.environ["REGISTER_URL"], headers={"Authorization": "Bearer " + secret},
+        json={"status": "online", "worker_url": origin, "kernel_slug": os.environ["NOTEBOOK_SLUG"], "recovery": True},
+        timeout=20, allow_redirects=False)
+    response.raise_for_status()
+    if response.json().get("ok") is not True: raise RuntimeError("Same-account connection recovery was not accepted")
+
+
 STAGE = ["setup"]
 
 
@@ -497,6 +524,7 @@ async def _keep_worker_online(page, origin, secret, context=None, key=None, on_r
     handed = False
     replacement = None
     next_handoff_attempt = 0
+    next_origin_check = 0
     while True:
         remaining = JOB_SECONDS - (time.monotonic() - STARTED)
         if not in_shift(utc_minutes()):
@@ -529,6 +557,16 @@ async def _keep_worker_online(page, origin, secret, context=None, key=None, on_r
             healthy = await asyncio.to_thread(verify_worker, origin, secret)
         except (requests.RequestException, ValueError):
             healthy = False
+        if not healthy and time.monotonic() >= next_origin_check:
+            next_origin_check = time.monotonic() + 5 * 60
+            alternate = await discover_existing_origin(page, secret, origin)
+            if alternate:
+                try:
+                    await asyncio.to_thread(recover_origin, alternate, secret)
+                    origin, healthy = alternate, True
+                    print("Recovered authenticated ingress on the same GPU; rendering and receipts preserved.", flush=True)
+                except (requests.RequestException, ValueError):
+                    pass
         if healthy and on_recovery is not None and not replacement:
             await asyncio.to_thread(on_recovery)
             on_recovery = None
@@ -643,6 +681,11 @@ async def run():
                 already_ready = await asyncio.to_thread(verify_worker, origin, secret)
             except (requests.RequestException, ValueError):
                 already_ready = False
+            if resume_existing and not already_ready:
+                alternate = await discover_existing_origin(page, secret, origin)
+                if alternate:
+                    await asyncio.to_thread(recover_origin, alternate, secret)
+                    origin, already_ready = alternate, True
             if resume_existing and not already_ready:
                 phase = await session_status(page, kernel_id)
                 if phase.upper() in STOPPED_STATES:
