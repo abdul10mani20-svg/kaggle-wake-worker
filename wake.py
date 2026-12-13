@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import threading
 import time
 import uuid
 import zipfile
@@ -400,7 +401,36 @@ def relay_ready(request_id, secret):
     return response.status_code == 200 and response.json().get("ready") is True
 
 
+DRIVE_PAUSE_SECONDS = 15
+
+
+def drive_url(register_url):
+    """The app's production driver sits beside the register endpoint."""
+    return register_url.rsplit("/", 1)[0] + "/drive"
+
+
+def drive_productions_forever(stop, secret):
+    """Advance background videos while this runner holds the engine, so nobody needs the studio open."""
+    url = drive_url(os.environ["REGISTER_URL"])
+    while not stop.is_set():
+        try:
+            requests.post(url, headers={"Authorization": "Bearer " + secret}, timeout=360)
+        except requests.RequestException:
+            pass  # the next pass retries; the app's one-minute schedule also drives
+        stop.wait(DRIVE_PAUSE_SECONDS)
+
+
 async def keep_worker_online(page, origin, secret, context=None, key=None, on_recovery=None, kernel_id=None):
+    stop = threading.Event()
+    if os.environ.get("REGISTER_URL"):
+        threading.Thread(target=drive_productions_forever, args=(stop, secret), daemon=True).start()
+    try:
+        return await _keep_worker_online(page, origin, secret, context, key, on_recovery, kernel_id)
+    finally:
+        stop.set()
+
+
+async def _keep_worker_online(page, origin, secret, context=None, key=None, on_recovery=None, kernel_id=None):
     """Stay with the open notebook while the worker runs: closing the tab lets Kaggle reclaim the session."""
     unhealthy_since = None
     last_note = 0.0
