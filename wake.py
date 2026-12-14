@@ -32,6 +32,9 @@ SHIFT_END_UTC_MIN = 20 * 60        # 21:00 West Africa Time
 GPU_START_UTC_MIN = max(SHIFT_START_UTC_MIN, SHIFT_END_UTC_MIN - 12 * 60)
 SLOTS = {str(n) for n in range(1, 13)}
 STARTED = time.monotonic()
+RUNNER_CAPTURES = {}
+MAX_CAPTURE_COUNT = 10
+MAX_CAPTURE_BYTES = 16_000_000
 
 class ApprovalRequired(Exception):
     pass
@@ -39,6 +42,60 @@ class ApprovalRequired(Exception):
 
 class QueueStalled(Exception):
     pass
+
+
+class RegistrationPending(Exception):
+    pass
+
+
+class RegistrationRejected(Exception):
+    pass
+
+
+def capture_encryption_box(secret):
+    key = hashlib.sha256((secret + "\0vibevid-public-repo-captures-v1").encode()).digest()
+    return SecretBox(key)
+
+
+async def capture_checkpoint(page, name):
+    """Keep screenshots only in memory until they are encrypted for the short-lived artifact."""
+    safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", name)[:80]
+    if not safe_name or safe_name in RUNNER_CAPTURES or len(RUNNER_CAPTURES) >= MAX_CAPTURE_COUNT:
+        return False
+    try:
+        image = await page.screenshot(full_page=False, animations="disabled")
+        if sum(len(item) for item in RUNNER_CAPTURES.values()) + len(image) > MAX_CAPTURE_BYTES:
+            print("Visual capture budget reached; additional screenshots skipped.", flush=True)
+            return False
+        RUNNER_CAPTURES[safe_name] = image
+        print("Runner visual checkpoint captured: " + safe_name, flush=True)
+        return True
+    except Exception as error:
+        print("Runner visual checkpoint unavailable: " + type(error).__name__, flush=True)
+        return False
+
+
+def persist_runner_captures():
+    if not RUNNER_CAPTURES:
+        return None
+    secret = os.environ.get("WORKER_REGISTER_SECRET", "")
+    folder_name = os.environ.get("RUNNER_TEMP")
+    if not secret or not folder_name:
+        RUNNER_CAPTURES.clear()
+        print("Visual checkpoints were not saved because encrypted artifact storage is unavailable.", flush=True)
+        return None
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zipped:
+        for name, image in RUNNER_CAPTURES.items():
+            zipped.writestr(name + ".png", image)
+    encrypted = bytes(capture_encryption_box(secret).encrypt(archive.getvalue()))
+    path = Path(folder_name) / "vibevid-runner-captures.enc"
+    path.write_bytes(encrypted)
+    path.chmod(0o600)
+    count = len(RUNNER_CAPTURES)
+    RUNNER_CAPTURES.clear()
+    print(f"Encrypted {count} runner visual checkpoints for one-day diagnosis.", flush=True)
+    return path
 
 
 def utc_minutes(now=None):
@@ -220,12 +277,61 @@ async def discover_existing_origin(page, secret, current):
     return None
 
 
+async def recover_alternate_origin(page, current, secret):
+    """Adopt a healthy tunnel printed by this notebook, only after app-side same-account validation."""
+    alternate = await discover_existing_origin(page, secret, current)
+    if not alternate:
+        return None
+    try:
+        await asyncio.to_thread(recover_origin, alternate, secret)
+        return alternate
+    except (requests.RequestException, ValueError, RuntimeError) as error:
+        print("Healthy alternate tunnel was not adopted; retaining the same notebook (" + type(error).__name__ + ").", flush=True)
+        return None
+
+
 def recover_origin(origin, secret):
     response = requests.post(os.environ["REGISTER_URL"], headers={"Authorization": "Bearer " + secret},
         json={"status": "online", "worker_url": origin, "kernel_slug": os.environ["NOTEBOOK_SLUG"], "recovery": True},
         timeout=20, allow_redirects=False)
     response.raise_for_status()
     if response.json().get("ok") is not True: raise RuntimeError("Same-account connection recovery was not accepted")
+
+
+def register_worker_ready(register_url, origin, request_id, slug, secret, attempts=5):
+    """Retry transient 503s, but never let a healthy notebook be mistaken for a second GPU."""
+    retryable_statuses = {408, 425, 429, 500, 502, 503, 504}
+    for attempt in range(attempts):
+        try:
+            response = requests.post(register_url, headers={"Authorization": "Bearer " + secret},
+                json={"status": "online", "worker_url": origin, "runner_request_id": request_id,
+                      "kernel_slug": slug, "recovery": True}, timeout=25, allow_redirects=False)
+        except requests.RequestException as error:
+            if attempt + 1 >= attempts:
+                raise RegistrationPending("Worker registration transport remained unavailable") from error
+            delay = min(15, 2 ** attempt)
+            print(f"Worker registration transport failed; retrying same account in {delay}s.", flush=True)
+            time.sleep(delay)
+            continue
+        if response.status_code == 200:
+            try:
+                accepted = response.json().get("ok") is True
+            except (ValueError, AttributeError):
+                accepted = False
+            if accepted:
+                return
+            raise RegistrationRejected("Worker registration returned an unexpected response")
+        if response.status_code not in retryable_statuses:
+            raise RegistrationRejected(f"Worker registration was refused (HTTP {response.status_code})")
+        if attempt + 1 >= attempts:
+            raise RegistrationPending(f"Worker registration remains unavailable (HTTP {response.status_code})")
+        retry_after = response.headers.get("Retry-After", "")
+        try:
+            delay = min(15, max(1, int(float(retry_after))))
+        except (TypeError, ValueError):
+            delay = min(15, 2 ** attempt)
+        print(f"Worker registration returned HTTP {response.status_code}; retrying same account in {delay}s.", flush=True)
+        time.sleep(delay)
 
 
 STAGE = ["setup"]
@@ -588,6 +694,7 @@ async def _keep_worker_online(page, origin, secret, context=None, key=None, on_r
     next_handoff_attempt = 0
     next_origin_check = 0
     next_registration = 0
+    next_recovery_attempt = 0
     while True:
         remaining = JOB_SECONDS - (time.monotonic() - STARTED)
         if not in_shift(utc_minutes()):
@@ -630,10 +737,17 @@ async def _keep_worker_online(page, origin, secret, context=None, key=None, on_r
                     print("Recovered authenticated ingress on the same GPU; rendering and receipts preserved.", flush=True)
                 except (requests.RequestException, ValueError):
                     pass
-        if healthy and on_recovery is not None and not replacement:
-            await asyncio.to_thread(on_recovery)
-            on_recovery = None
         now = time.monotonic()
+        if healthy and on_recovery is not None and not replacement and now >= next_recovery_attempt:
+            next_recovery_attempt = now + 60
+            try:
+                await asyncio.to_thread(on_recovery)
+                on_recovery = None
+            except RegistrationRejected as error:
+                print("Worker is healthy but VibeVid refused its registration; preserving this notebook without starting another account.", flush=True)
+                on_recovery = None
+            except (RegistrationPending, requests.RequestException) as error:
+                print("VibeVid registration is still unavailable; preserving this notebook and retrying shortly.", flush=True)
         if healthy and not replacement and os.environ.get("REGISTER_URL") and now >= next_registration:
             next_registration = now + 5 * 60
             try: await asyncio.to_thread(recover_origin, origin, secret)
@@ -705,6 +819,7 @@ async def run():
             if state is None and not fallback_cookies:
                 raise ApprovalRequired("No authorized saved session is configured")
             await page.goto("https://www.kaggle.com/me", wait_until="domcontentloaded")
+            await capture_checkpoint(page, "00_account_page_opened")
             await require_no_challenge(page)
             if "/account/login" in page.url and state is not None and fallback_cookies:
                 await context.clear_cookies()
@@ -716,6 +831,7 @@ async def run():
             if page.url.rstrip("/").split("/")[-1].lower() != slug.split("/")[0].lower():
                 raise ApprovalRequired("Saved session belongs to a different account")
             await page.goto(url + "/edit", wait_until="domcontentloaded")
+            await capture_checkpoint(page, "01_notebook_editor_opened")
             await require_no_challenge(page)
             if "We can't find that page" in await page.locator("body").inner_text():
                 print("Kaggle says the notebook page does not exist for this account.", flush=True)
@@ -729,6 +845,7 @@ async def run():
                     await expect(run_all.first).to_be_enabled(timeout=120000)
                     await expect(page.get_by_role("button", name=re.compile(r"Editor\s+Loading", re.I))).to_have_count(0, timeout=120000)
                     await expect(page.get_by_role("textbox").first).to_be_visible(timeout=120000)
+                    await capture_checkpoint(page, "02_existing_editor_ready")
                 finally:
                     await inspect_existing_editor(page, key)
                 return
@@ -736,6 +853,7 @@ async def run():
             run_all = page.get_by_role("button", name=re.compile(r"\brun all$", re.I))
             try:
                 await run_all.first.wait_for(timeout=120000)
+                await capture_checkpoint(page, "02_run_all_control_visible")
             except Exception:
                 try:
                     names = await page.locator("button, [role=button]").all_inner_texts()
@@ -764,12 +882,8 @@ async def run():
                     print("Existing session status unavailable; retaining this same notebook without starting a GPU.", flush=True)
             def register_ready():
                 nonlocal registered
-                response = requests.post(os.environ["REGISTER_URL"],
-                    headers={"Authorization": "Bearer " + secret},
-                    json={"status": "online", "worker_url": origin, "runner_request_id": os.environ["STARTUP_REQUEST_ID"], "kernel_slug": slug}, timeout=20, allow_redirects=False)
-                response.raise_for_status()
-                if response.json().get("ok") is not True:
-                    raise RuntimeError("Worker registration was not accepted")
+                register_worker_ready(os.environ["REGISTER_URL"], origin,
+                    os.environ["STARTUP_REQUEST_ID"], slug, secret)
                 registered = True
             if already_ready:
                 STAGE[0] = "verify relay editor"
@@ -780,11 +894,13 @@ async def run():
                 STAGE[0] = "check internet"
                 if not await ensure_internet(page):
                     raise RuntimeError("Notebook Internet could not be confirmed")
+                await capture_checkpoint(page, "03_internet_confirmed")
                 STAGE[0] = "wait for editor"
                 await wait_for_editor(page, run_all)
                 STAGE[0] = "check internet"
                 if not await ensure_internet(page):
                     raise RuntimeError("Notebook Internet could not be confirmed")
+                await capture_checkpoint(page, "04_editor_ready_internet_confirmed")
                 STAGE[0] = "click Run All"
                 # Do not restart a notebook that is already executing.
                 # "Stop session" only means a container is allocated, not that its cells are executing.
@@ -794,6 +910,7 @@ async def run():
                     if not resume_existing and not await wait_until_gpu_window(page):
                         return
                     await click_run_all(page, run_all)
+                    await capture_checkpoint(page, "05_run_all_clicked")
                     bootstrapped = True
             STAGE[0] = "wait for worker"
             # Editor preparation is not GPU allocation. The GPU queue budget begins after Run All,
@@ -802,6 +919,7 @@ async def run():
             deadline = allocation_started + WAIT_SECONDS
             boot_started = None
             last_save = 0.0
+            next_alternate_origin_check = 0.0
             while time.monotonic() < deadline:
                 if not in_shift(utc_minutes()):
                     print("Shift ended during startup; closing the notebook until tomorrow.", flush=True)
@@ -812,9 +930,28 @@ async def run():
                     ready = await asyncio.to_thread(verify_worker, origin, secret)
                 except (requests.RequestException, ValueError):
                     ready = False
+                if not ready and time.monotonic() >= next_alternate_origin_check:
+                    next_alternate_origin_check = time.monotonic() + 5 * 60
+                    alternate = await recover_alternate_origin(page, origin, secret)
+                    if alternate:
+                        origin, ready = alternate, True
+                        print("Recovered authenticated alternate ingress during startup; keeping the same GPU and account.", flush=True)
+                        await capture_checkpoint(page, "06_alternate_tunnel_adopted")
                 if ready:
                     already_ready = True
-                    await asyncio.to_thread(register_ready)
+                    await capture_checkpoint(page, "08_private_worker_health_confirmed")
+                    try:
+                        await asyncio.to_thread(register_ready)
+                    except RegistrationPending:
+                        print("Private worker health passed, but VibeVid registration is transiently unavailable; keeping this account open.", flush=True)
+                        STAGE[0] = "keep worker online"
+                        await keep_worker_online(page, origin, secret, context, key, on_recovery=register_ready, kernel_id=kernel_id)
+                        return
+                    except RegistrationRejected:
+                        print("Private worker health passed, but VibeVid refused registration; keeping this account open and not switching accounts.", flush=True)
+                        STAGE[0] = "keep worker online"
+                        await keep_worker_online(page, origin, secret, context, key, kernel_id=kernel_id)
+                        return
                     print("Private worker health and registration confirmed.", flush=True)
                     STAGE[0] = "keep worker online"
                     await keep_worker_online(page, origin, secret, context, key, kernel_id=kernel_id)
@@ -822,6 +959,7 @@ async def run():
                 label = await session_status(page, kernel_id)
                 if label != last_phase:
                     print(f"Startup status observed: {label} at {int(time.monotonic() - allocation_started)}s", flush=True)
+                    await capture_checkpoint(page, "status_" + label.lower())
                 last_phase = label
                 if label == "unknown":
                     try:
@@ -852,7 +990,14 @@ async def run():
                 print(f"Kaggle status: {label}; waiting for verified worker readiness; {int((deadline-time.monotonic())/60)} minutes remaining.", flush=True)
                 await asyncio.sleep(POLL_SECONDS)
             raise RuntimeError("Worker was not ready within the startup window")
+        except Exception:
+            await capture_checkpoint(page, "99_failure")
+            raise
         finally:
+            try:
+                persist_runner_captures()
+            except Exception as capture_error:
+                print("Encrypted runner screenshots could not be saved: " + type(capture_error).__name__, flush=True)
             # Saving the refreshed session must never hide the real outcome or abort the run.
             if authenticated:
                 await save_session(context, key)

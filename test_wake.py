@@ -120,6 +120,15 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await wake.discover_existing_origin(page, "test-secret", "https://broken.ngrok-free.dev"))
         with patch("wake.verify_worker", return_value=True):
             self.assertEqual(await wake.discover_existing_origin(page, "test-secret", "https://broken.ngrok-free.dev"), "https://same-engine.gradio.live")
+    async def test_alternate_origin_is_adopted_only_after_same_account_registration(self):
+        with patch("wake.discover_existing_origin", new_callable=AsyncMock, return_value="https://same-engine.gradio.live"), \
+             patch("wake.recover_origin") as register:
+            self.assertEqual(await wake.recover_alternate_origin(Mock(), "https://broken.ngrok-free.dev", "test-secret"), "https://same-engine.gradio.live")
+        register.assert_called_once_with("https://same-engine.gradio.live", "test-secret")
+    async def test_alternate_origin_registration_refusal_keeps_current_address(self):
+        with patch("wake.discover_existing_origin", new_callable=AsyncMock, return_value="https://same-engine.gradio.live"), \
+             patch("wake.recover_origin", side_effect=RuntimeError("refused")):
+            self.assertIsNone(await wake.recover_alternate_origin(Mock(), "https://broken.ngrok-free.dev", "test-secret"))
     async def test_relay_waits_for_existing_running_session_without_run_all(self):
         page = Mock()
         with patch("wake.session_status", new_callable=AsyncMock, return_value="RUNNING") as status, patch("wake.require_no_challenge", new_callable=AsyncMock), patch("wake.keep_tab_active", new_callable=AsyncMock):
@@ -187,6 +196,8 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             if preserve_healthy: raise wake.QueueStalled("editor unavailable")
         async def queue_wait(_): clock[0] += 10 * 60
         response = Mock()
+        response.status_code = 200
+        response.headers = {}
         response.json.return_value = {"ok": True}
         env = {"ACCOUNT_SLOT": "1", "NOTEBOOK_SLUG": "u/nb", "SESSION_ENCRYPTION_KEY": "test-key",
                "WORKER_REGISTER_SECRET": "test-secret", "WORKER_ORIGIN": "https://test.ngrok-free.dev",
@@ -352,9 +363,38 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             wake.startup_phase("Running", 0, boot, 64 * 60)
 
-    def test_unknown_status_never_resets_queue(self):
+    def test_unknown_status_waits_for_outer_bound_not_queue_alarm(self):
+        self.assertIsNone(wake.startup_phase("unknown", 0, None, 25 * 60))
         with self.assertRaises(wake.QueueStalled):
-            wake.startup_phase("unknown", 0, None, 25 * 60)
+            wake.startup_phase("unknown", 0, None, wake.WAIT_SECONDS)
+
+    def test_unknown_gap_pauses_boot_clock(self):
+        # Run 57: RUNNING, then ~38 min unknown, then RUNNING must not trip the 40-min boot limit.
+        boot = wake.startup_phase("unknown", 0, 600, 900, 660)
+        self.assertEqual(boot, 840)
+        self.assertEqual(wake.startup_phase("running", 0, boot, 900 + 120), boot)
+
+    def test_unknown_after_confirmed_boot_keeps_boot_clock(self):
+        self.assertEqual(wake.startup_phase("unknown", 0, 600, 900), 600)
+        # Silence never trips the boot alarm; only the outer startup bound ends the attempt.
+        self.assertEqual(wake.startup_phase("unknown", 0, 600, 600 + wake.BOOT_SECONDS), 600)
+
+    def test_transient_running_does_not_consume_later_boot_window(self):
+        boot = wake.startup_phase("RUNNING", 0, None, 90)
+        boot = wake.startup_phase("QUEUED", 0, boot, 120)
+        self.assertIsNone(boot)
+        boot = wake.startup_phase("RUNNING", 0, boot, 24 * 60)
+        self.assertEqual(boot, 24 * 60)
+        self.assertEqual(wake.startup_phase("RUNNING", 0, boot, 63 * 60), boot)
+        with self.assertRaisesRegex(RuntimeError, "execution window"):
+            wake.startup_phase("RUNNING", 0, boot, 64 * 60)
+
+    def test_non_running_observations_invalidate_boot_not_queue_deadline(self):
+        for label in ("Queued", "Session is starting"):
+            with self.subTest(label=label):
+                self.assertIsNone(wake.startup_phase(label, 0, 90, 120))
+                with self.assertRaises(wake.QueueStalled):
+                    wake.startup_phase(label, 0, 90, 25 * 60)
 
     async def test_checkpoint_is_encrypted_and_origin_scoped(self):
         import tempfile
@@ -395,3 +435,76 @@ if __name__ == "__main__":
 def test_drive_url_sits_beside_register():
     import wake
     assert wake.drive_url("https://living-project-compass.lovable.app/api/public/worker/register") == "https://living-project-compass.lovable.app/api/public/worker/drive"
+
+def test_notebook_repairs_never_touch_running_unknown_or_relay_sessions():
+    assert wake.can_repair_notebook(False, False, "STOPPED", None)
+    for status in ("RUNNING", "STARTING", "QUEUED", "unknown"):
+        assert not wake.can_repair_notebook(False, False, status, None)
+    assert not wake.can_repair_notebook(True, False, "STOPPED", None)
+    assert not wake.can_repair_notebook(False, True, "STOPPED", None)
+    assert not wake.can_repair_notebook(False, False, "STOPPED", "active-session")
+
+
+def test_registration_retries_transient_server_errors_and_uses_same_notebook_recovery():
+    responses = []
+    for status in (503, 503, 200):
+        response = Mock(status_code=status, headers={})
+        response.json.return_value = {"ok": status == 200}
+        responses.append(response)
+    with patch("wake.requests.post", side_effect=responses) as post, patch("wake.time.sleep") as pause:
+        wake.register_worker_ready("https://app.example/register", "https://fresh.gradio.live", "receipt-1", "user/nb", "secret")
+    assert post.call_count == 3
+    assert post.call_args.kwargs["json"] == {
+        "status": "online", "worker_url": "https://fresh.gradio.live", "runner_request_id": "receipt-1",
+        "kernel_slug": "user/nb", "recovery": True,
+    }
+    assert pause.call_count == 2
+
+
+def test_registration_refusal_is_not_retried_or_misreported_as_ready():
+    response = Mock(status_code=409, headers={})
+    with patch("wake.requests.post", return_value=response) as post, patch("wake.time.sleep") as pause:
+        try:
+            wake.register_worker_ready("https://app.example/register", "https://fresh.gradio.live", "receipt-1", "user/nb", "secret")
+        except wake.RegistrationRejected:
+            pass
+        else:
+            raise AssertionError("Expected a permanent registration refusal")
+    post.assert_called_once()
+    pause.assert_not_called()
+
+
+class CaptureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_visual_checkpoints_are_encrypted_before_artifact_storage(self):
+        import io
+        import tempfile
+        from pathlib import Path
+        from zipfile import ZipFile
+        wake.RUNNER_CAPTURES.clear()
+        image = b"\x89PNG\r\n\x1a\nprivate-test-screenshot"
+        page = Mock()
+        page.screenshot = AsyncMock(return_value=image)
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"RUNNER_TEMP": folder, "WORKER_REGISTER_SECRET": "test-secret"}):
+            self.assertTrue(await wake.capture_checkpoint(page, "01_editor_ready"))
+            artifact = wake.persist_runner_captures()
+            self.assertEqual(artifact, Path(folder) / "vibevid-runner-captures.enc")
+            encrypted = artifact.read_bytes()
+            self.assertNotIn(image, encrypted)
+            decrypted = wake.capture_encryption_box("test-secret").decrypt(encrypted)
+            with ZipFile(io.BytesIO(decrypted)) as zipped:
+                self.assertEqual(zipped.namelist(), ["01_editor_ready.png"])
+                self.assertEqual(zipped.read("01_editor_ready.png"), image)
+
+
+class RegistrationRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_transient_registration_failure_keeps_the_same_notebook_open(self):
+        clock = [0]
+        async def advance(_):
+            clock[0] = wake.JOB_SECONDS
+        retry = Mock(side_effect=wake.RegistrationPending("temporary 503"))
+        with patch.dict(os.environ, {"REGISTER_URL": ""}), patch("wake.STARTED", 0), \
+             patch("wake.time.monotonic", side_effect=lambda: clock[0]), patch("wake.utc_minutes", return_value=600), \
+             patch("wake.verify_worker", return_value=True), patch("wake.keep_tab_active", new_callable=AsyncMock), \
+             patch("wake.require_no_challenge", new_callable=AsyncMock), patch("wake.asyncio.sleep", side_effect=advance):
+            await wake.keep_worker_online(Mock(), "https://test.ngrok-free.dev", "test-secret", on_recovery=retry)
+        retry.assert_called_once()

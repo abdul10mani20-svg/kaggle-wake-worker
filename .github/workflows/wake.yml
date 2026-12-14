@@ -85,3 +85,11 @@ jobs:
           path: ${{ runner.temp }}/vibevid-diagnostics.enc
           if-no-files-found: error
           retention-days: 1
+      - name: Preserve encrypted runner screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: runner-captures-${{ github.run_id }}
+          path: ${{ runner.temp }}/vibevid-runner-captures.enc
+          if-no-files-found: ignore
+          retention-days: 1
