@@ -164,11 +164,20 @@ async def save_session(context, key):
 
 
 def startup_phase(label, started, boot_started, now):
-    """Boot requires continuous RUNNING observations; allocation keeps its original deadline."""
-    running = label.lower() == "running"
+    """Boot requires continuous RUNNING observations; allocation keeps its original deadline.
+    A confirmed non-running label clears boot timing. Missing evidence ("unknown") neither starts
+    nor clears boot timing and cannot by itself trip the queue alarm; the outer WAIT_SECONDS bound
+    still ends the attempt, so an unobservable editor never hangs the runner."""
+    lowered = label.lower()
+    running = lowered == "running"
+    if lowered == "unknown":
+        if now - started >= WAIT_SECONDS:
+            raise QueueStalled("Kaggle status stayed unobservable for the whole startup window")
+        if boot_started is not None and now - boot_started >= BOOT_SECONDS:
+            raise RuntimeError("Worker boot exceeded its separate execution window")
+        return boot_started
     if not running:
         # A transient RUNNING signal can precede allocation. Queue time is not boot time.
-        # Keep the original queue deadline and outer startup deadline bounded.
         boot_started = None
     if boot_started is None and running:
         boot_started = now
@@ -473,6 +482,12 @@ async def session_status(page, kernel_id):
         return "STARTING"
     if re.search(r"session (?:is )?queued", text, re.I):
         return "QUEUED"
+    try:
+        # Executing cells are direct evidence of an allocated, running container.
+        if await page.get_by_role("button", name=re.compile(r"stop (?:execution|all)|cancel run", re.I)).count():
+            return "RUNNING"
+    except Exception:
+        pass
     return "unknown"
 
 
@@ -803,6 +818,8 @@ async def run():
                     await keep_worker_online(page, origin, secret, context, key, kernel_id=kernel_id)
                     return
                 label = await session_status(page, kernel_id)
+                if label != last_phase:
+                    print(f"Startup status observed: {label} at {int(time.monotonic() - allocation_started)}s", flush=True)
                 last_phase = label
                 if label == "unknown":
                     try:
