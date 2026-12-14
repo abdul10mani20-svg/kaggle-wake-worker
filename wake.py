@@ -163,7 +163,7 @@ async def save_session(context, key):
         print("Could not checkpoint session: " + type(error).__name__, flush=True)
 
 
-def startup_phase(label, started, boot_started, now):
+def startup_phase(label, started, boot_started, now, previous_now=None):
     """Boot requires continuous RUNNING observations; allocation keeps its original deadline.
     A confirmed non-running label clears boot timing. Missing evidence ("unknown") neither starts
     nor clears boot timing and cannot by itself trip the queue alarm; the outer WAIT_SECONDS bound
@@ -173,8 +173,9 @@ def startup_phase(label, started, boot_started, now):
     if lowered == "unknown":
         if now - started >= WAIT_SECONDS:
             raise QueueStalled("Kaggle status stayed unobservable for the whole startup window")
-        if boot_started is not None and now - boot_started >= BOOT_SECONDS:
-            raise RuntimeError("Worker boot exceeded its separate execution window")
+        if boot_started is not None and previous_now is not None:
+            # Pause the boot clock during unobservable gaps: silence is not boot progress.
+            boot_started += max(0, now - previous_now)
         return boot_started
     if not running:
         # A transient RUNNING signal can precede allocation. Queue time is not boot time.
@@ -694,6 +695,7 @@ async def run():
         already_ready = False
         kernel_id = None
         last_phase = "unknown"
+        previous_phase_now = None
         resume_existing = os.environ.get("RESUME_EXISTING", "").lower() == "true"
         bootstrap_existing = os.environ.get("BOOTSTRAP_EXISTING", "").lower() == "true"
         inspect_existing = os.environ.get("INSPECT_EXISTING", "").lower() == "true"
@@ -841,7 +843,9 @@ async def run():
                     print("Existing GPU still running; retaining its tab during unconfirmed tunnel recovery.", flush=True)
                     await keep_worker_online(page, origin, secret, context, key, on_recovery=register_ready, kernel_id=kernel_id)
                     return
-                boot_started = startup_phase(label, allocation_started, boot_started, time.monotonic())
+                phase_now = time.monotonic()
+                boot_started = startup_phase(label, allocation_started, boot_started, phase_now, previous_phase_now)
+                previous_phase_now = phase_now
                 if time.monotonic() - last_save >= SESSION_SAVE_SECONDS:
                     await save_session(context, key)
                     last_save = time.monotonic()
@@ -855,10 +859,13 @@ async def run():
             if not inspect_existing and ((not registered and not already_ready) or not in_shift(utc_minutes())):
                 stopped = not authenticated and not resume_existing
                 if authenticated:
-                    if not resume_existing or last_phase.upper() in {"QUEUED", "STARTING"} or not in_shift(utc_minutes()):
+                    confirmed = last_phase.upper() in {"QUEUED", "STARTING", "RUNNING"} or last_phase.upper() in STOPPED_STATES
+                    if not in_shift(utc_minutes()) or (confirmed and (not resume_existing or last_phase.upper() in {"QUEUED", "STARTING"})):
                         await stop_notebook_for_night(page, "failed startup" if in_shift(utc_minutes()) else "overnight rest")
                     if kernel_id is not None:
                         stopped = (await session_status(page, kernel_id)).upper() in STOPPED_STATES
+                    if not stopped:
+                        print("Startup outcome: session closure unconfirmed (last status " + last_phase + "); recorded as status unresolved, not queue stalled.", flush=True)
                 try:
                     await asyncio.to_thread(record_runner_outcome, slug, secret, stopped)
                 except Exception:
