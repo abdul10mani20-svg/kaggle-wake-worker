@@ -164,8 +164,12 @@ async def save_session(context, key):
 
 
 def startup_phase(label, started, boot_started, now):
-    """Allocation and execution get separate budgets; unknown status never resets either."""
+    """Boot requires continuous RUNNING observations; allocation keeps its original deadline."""
     running = label.lower() == "running"
+    if not running:
+        # A transient RUNNING signal can precede allocation. Queue time is not boot time.
+        # Keep the original queue deadline and outer startup deadline bounded.
+        boot_started = None
     if boot_started is None and running:
         boot_started = now
     if boot_started is None and now - started >= QUEUE_GIVE_UP_SECONDS:
